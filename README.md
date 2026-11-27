@@ -110,7 +110,7 @@ operating system (current directory, home, temp). `mmap.h` maps a file
 instead of copying it. `filelock.h` locks a whole file between processes.
 `env.h` reads and writes environment variables as UTF-8 on both platforms.
 
-**The rest.** `utf.h` converts between UTF-8 and UTF-16. `error.h` is the
+**The rest.** `utf.h` converts between UTF-8 and UTF-16: strictly for paths, and for strings by a rule the caller chooses for ill-formed input. `error.h` is the
 last operating-system error, without caring which operating system.
 `subprocess.h` runs a program and collects its output. `library.h` loads a
 shared library at run time. `random.h` is one handle over a seeded generator (MT19937, MT19937-64, xoshiro256++, PCG64, SplitMix64, Java's `java.util.Random`), or over an engine another library supplies.
@@ -124,6 +124,7 @@ The long arguments live next to the modules they belong to:
 | --- | --- |
 | [documentation/memory.md](documentation/memory.md) | The allocator and the traced heap |
 | [documentation/base64.md](documentation/base64.md) | Base64 and its strictness options |
+| [documentation/utf.md](documentation/utf.md) | UTF-8 and UTF-16, and what an unpaired surrogate becomes |
 | [documentation/file.md](documentation/file.md) | Whole-file read and atomic replace |
 | [documentation/path.md](documentation/path.md) | Lexical paths and the environment |
 | [documentation/thread-pool.md](documentation/thread-pool.md) | The worker pool |
