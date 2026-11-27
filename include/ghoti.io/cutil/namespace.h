@@ -26,7 +26,7 @@
  * `gcu_hash64_create` becomes `ghotiio_cutil_dev_gcu_hash64_create` by the
  * time the compiler sees it.  A program keeps writing the short name; two
  * builds of this library with different BRANCH values produce disjoint symbol
- * sets and can be loaded into one process.  See CONVENTIONS.md section 4.
+ * sets and can be loaded into one process.
  *
  * This is one file rather than a block per header on purpose.  A rename must
  * be seen before the first declaration that uses the name, and with the
