@@ -391,7 +391,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # coverage target does, because --coverage links the gcov runtime, whose
 # mangle_path check-symbols is right to reject in a shipping library and
 # wrong to reject in an instrumented one. Spelled as text's TEST_GATES is.
-TEST_GATES ?= check-symbols check-win32-parse check-win32-linkage check-clang check-rebuild check-stamps check-fiber-defects check-loop-defects check-base64-defects check-utf-defects
+TEST_GATES ?= check-symbols check-win32-parse check-win32-linkage check-clang check-rebuild check-stamps check-fiber-defects check-loop-defects check-base64-defects check-utf-defects check-sanitizer-build
 
 # Used by check-clang. Empty when clang is not installed, which that
 # target reports rather than failing over.
@@ -821,7 +821,7 @@ $(APP_DIR)/test-safemath-portable$(EXE_EXTENSION): test/test-safemath-portable.c
 .PHONY: clean cloc docs docs-pdf coverage check-symbols check-win32-parse check-clang test-tsan
 .PHONY: check-rebuild check-stamps
 # Release build commands
-.PHONY: all install test test-asan test-ubsan test-watch uninstall watch
+.PHONY: all install test test-asan test-ubsan test-watch uninstall watch check-sanitizer-build
 # Debug build commands
 .PHONY: all-debug install-debug test-debug test-watch-debug uninstall-debug watch-debug
 
@@ -1359,6 +1359,24 @@ else
 	@exit 1
 endif
 
+
+# The sanitizer trees are built with their own flags (-O1 and the
+# instrumentation for ASan+UBSan, -fsanitize=thread for TSan), and with
+# -Werror a warning that only those flags raise fails test-asan or test-tsan
+# while `make test` passes, and would go unseen until someone ran the
+# sanitizer target, because nothing else builds those trees. So `make test`
+# builds every ASan+UBSan and ThreadSanitizer test program (each tree's
+# instrumented library objects and its link, and each test's compile and link)
+# without running them: running is test-asan's and test-tsan's job. Linux
+# only, where both sanitizers are part of the toolchain.
+check-sanitizer-build: ## Fail if the ASan+UBSan or ThreadSanitizer test programs stop building
+ifeq ($(OS_NAME), Linux)
+check-sanitizer-build: $(ASAN_APP_DIR)/$(ASAN_TARGET) $(ASAN_TEST_BINARIES) \
+		$(TSAN_APP_DIR)/$(TSAN_TARGET) $(TSAN_TEST_BINARIES)
+	@printf 'The ASan+UBSan and ThreadSanitizer test programs build.\n'
+else
+	@printf 'check-sanitizer-build: skipped (Linux only)\n'
+endif
 
 # ---------------------------------------------------------------------------
 # The fiber gate, and the defects it plants
