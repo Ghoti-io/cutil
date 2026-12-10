@@ -323,6 +323,25 @@ static bool gcu_resolver_listed(const GCU_Socket_Address * list, size_t count,
   return false;
 }
 
+/**
+ * The result for a failed system lookup of @p name.  A numeric address of
+ * the other family has no address of this one, whatever code the system
+ * chose to say so with: glibc says EAI_ADDRFAMILY, and wine's GetAddrInfoW
+ * passes that Linux code through untranslated, where Windows' own code is
+ * not one any document promises.  So that answer is not found on every
+ * platform.  Only a failure is reclassified; a system that answers such a
+ * name (glibc's ::ffff:a.b.c.d asked as IPv4) keeps its answer.
+ */
+static GCU_Resolver_Result gcu_resolver_failed(
+  const char * name, GCU_Socket_Family family, int error) {
+  GCU_Socket_Address literal;
+  if (gcu_socket_address_parse(&literal, name, 0) == GCU_SOCKET_OK
+      && literal.family != family) {
+    return GCU_RESOLVER_NOT_FOUND;
+  }
+  return gcu_resolver_result_from_system(error);
+}
+
 #ifdef _WIN32
 GCU_Resolver_Result gcu_resolver_result_from_system(int error) {
   switch (error) {
@@ -364,7 +383,7 @@ static GCU_Resolver_Result gcu_resolver_system(void * query_data,
   int status = GetAddrInfoW(wide, NULL, &hints, &list);
   if (status != 0) {
     *out_error = status;
-    return gcu_resolver_result_from_system(status);
+    return gcu_resolver_failed(name, family, status);
   }
   size_t count = 0;
   GCU_Resolver_Result result = GCU_RESOLVER_OK;
@@ -425,7 +444,7 @@ static GCU_Resolver_Result gcu_resolver_system(void * query_data,
       *out_os_error = errno;
     }
     *out_error = status;
-    return gcu_resolver_result_from_system(status);
+    return gcu_resolver_failed(name, family, status);
   }
   // A name can be listed more than once (glibc answers "localhost" over IPv4
   // with 127.0.0.1 twice when the hosts file names it on two lines); each

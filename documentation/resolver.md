@@ -242,8 +242,14 @@ not narrow its rules. On glibc that means the legacy IPv4 forms (`127.1`,
 `0x7f.1`, a bare 32-bit number) are accepted, and `::ffff:1.2.3.4` asked as
 IPv4 is answered with `1.2.3.4`. Windows and other C libraries differ in
 detail, so the answer to a numeric name is not the same on every platform.
-A literal of the other family is not found: `getaddrinfo` returns
-`EAI_ADDRFAMILY`, which maps to not found. A caller that wants one strict
+A literal of the other family is not found on every platform. glibc's
+`getaddrinfo` says so with `EAI_ADDRFAMILY`. Under wine, `GetAddrInfoW`
+returns that same Linux code (-9) untranslated, which no Winsock mapping
+names, and what Windows itself returns is not documented. So when the system
+lookup fails and the name parses (`gcu_socket_address_parse()`) as an
+address of the other family, the answer is not found, with the system's code
+kept in `error`. Only a failure is reclassified: a system that answers such
+a name keeps its answer. A caller that wants one strict
 form parses with `gcu_socket_address_parse()` first and needs no lookup at
 all.
 
