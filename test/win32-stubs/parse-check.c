@@ -22,6 +22,7 @@
 #include <ghoti.io/cutil/subprocess.h>
 #include <ghoti.io/cutil/barrier.h>
 #include <ghoti.io/cutil/fiber.h>
+#include <ghoti.io/cutil/clock.h>
 #include <ghoti.io/cutil/socket.h>
 #include <ghoti.io/cutil/loop.h>
 

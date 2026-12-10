@@ -94,8 +94,8 @@
  *
  * ## Timers
  *
- * One-shot, in integer milliseconds on a monotonic clock, started from the
- * moment of the call.  A timer never fires early; how late it fires depends
+ * One-shot, in integer milliseconds on the monotonic clock of clock.h,
+ * started from the moment of the call.  A timer never fires early; how late it fires depends
  * on what else the loop is doing.  There is no periodic timer: start another
  * from the callback.
  *

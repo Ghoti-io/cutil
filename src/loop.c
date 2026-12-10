@@ -18,7 +18,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// accept4(), eventfd() and CLOCK_MONOTONIC are not in strict ISO C.
+// accept4() and eventfd() are not in strict ISO C.
 #ifndef _WIN32
 #define _GNU_SOURCE
 #endif
@@ -74,6 +74,7 @@
 #include <mswsock.h>
 #endif
 
+#include <ghoti.io/cutil/clock.h>
 #include <ghoti.io/cutil/fiber.h>
 #include <ghoti.io/cutil/loop.h>
 #include <ghoti.io/cutil/mutex.h>
@@ -88,7 +89,6 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -216,25 +216,13 @@ static bool gcu_loop_is_owner(const GCU_Loop * loop) {
 }
 
 //
-// The clock.  Nanoseconds, so that a timer started a fraction of a
-// millisecond into one never fires a fraction of a millisecond early.
+// The clock is clock.h's, so that a deadline a caller works out from
+// gcu_clock_monotonic_ms() and a timer started for the time left agree.
+// Nanoseconds, so that a timer started a fraction of a millisecond into one
+// never fires a fraction of a millisecond early.
 //
 static int64_t gcu_loop_now(void) {
-#ifdef _WIN32
-  static LARGE_INTEGER frequency;
-  if (frequency.QuadPart == 0) {
-    QueryPerformanceFrequency(&frequency);
-  }
-  LARGE_INTEGER counter;
-  QueryPerformanceCounter(&counter);
-  int64_t seconds = counter.QuadPart / frequency.QuadPart;
-  int64_t rest = counter.QuadPart % frequency.QuadPart;
-  return seconds * 1000000000 + rest * 1000000000 / frequency.QuadPart;
-#else
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
-#endif
+  return gcu_clock_monotonic_ns();
 }
 
 //

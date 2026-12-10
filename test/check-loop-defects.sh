@@ -1,12 +1,13 @@
 #!/bin/sh
 #
-# One arm of `make check-loop-defects`: run the loop tests against a library
-# the gate built with a defect planted in it, and require them to notice.
+# One arm of `make check-loop-defects` or `make check-network-defects`: run
+# a test against a library the gate built with a defect planted in it, and
+# require it to notice.
 #
 #   check-loop-defects.sh NAME BINARY GOODDIR PLANTDIR EXPECT [VAR=VALUE ...]
 #
 # NAME      what is planted, for the message.
-# BINARY    the test-loop executable for this tree.
+# BINARY    the test executable for this tree.
 # GOODDIR   directory holding the real library, for the control run.
 # PLANTDIR  directory holding the library with the defect.
 # EXPECT    an extended regular expression the planted run's output must

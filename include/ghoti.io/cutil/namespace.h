@@ -635,6 +635,9 @@
 #define gcu_vector8_reserve GHOTIIO_CUTIL(gcu_vector8_reserve)
 #define GCU_Vector8_Value GHOTIIO_CUTIL(GCU_Vector8_Value)
 
+#define gcu_clock_monotonic_ns GHOTIIO_CUTIL(gcu_clock_monotonic_ns)
+#define gcu_clock_monotonic_ms GHOTIIO_CUTIL(gcu_clock_monotonic_ms)
+
 #define gcu_socket_address_ipv4 GHOTIIO_CUTIL(gcu_socket_address_ipv4)
 #define gcu_socket_address_ipv6 GHOTIIO_CUTIL(gcu_socket_address_ipv6)
 #define gcu_socket_address_loopback GHOTIIO_CUTIL(gcu_socket_address_loopback)

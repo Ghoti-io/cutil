@@ -104,6 +104,8 @@ drives them: start a read, write, accept, connect, datagram or timer as a
 record the caller owns, and learn when it completed (`epoll` on Linux, an I/O
 completion port on Windows). Another thread can only post work into a loop,
 and a fiber can wait on an operation and be resumed on its own thread.
+`clock.h` is the monotonic clock the loop's timers run on, in nanoseconds or
+milliseconds, for deadlines a caller keeps itself.
 
 **Files.** `file.h` reads a whole file, replaces one atomically, and offers a
 thin handle for files too large to hold. `dir.h` creates, removes and walks
@@ -134,7 +136,7 @@ The long arguments live next to the modules they belong to:
 | [documentation/thread-pool.md](documentation/thread-pool.md) | The worker pool |
 | [documentation/sequencer.md](documentation/sequencer.md) | The reorder buffer |
 | [documentation/fiber.md](documentation/fiber.md) | Fibers: the switch, guard pages, sanitizer annotations |
-| [documentation/loop.md](documentation/loop.md) | The event loop and sockets: completion-shaped, caller-owned records, one thread |
+| [documentation/loop.md](documentation/loop.md) | The event loop, sockets and the clock: completion-shaped, caller-owned records, one thread |
 | [documentation/random.md](documentation/random.md) | The random engine and the seeded algorithms |
 
 `make docs` builds the manual from the headers.

@@ -357,6 +357,7 @@ LIBOBJECTS := \
 	$(OBJ_DIR)/atomic_wait.o \
 	$(OBJ_DIR)/barrier.o \
 	$(OBJ_DIR)/base64.o \
+	$(OBJ_DIR)/clock.o \
 	$(OBJ_DIR)/cond.o \
 	$(OBJ_DIR)/dir.o \
 	$(OBJ_DIR)/error.o \
@@ -393,7 +394,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # coverage target does, because --coverage links the gcov runtime, whose
 # mangle_path check-symbols is right to reject in a shipping library and
 # wrong to reject in an instrumented one. Spelled as text's TEST_GATES is.
-TEST_GATES ?= check-symbols check-win32-parse check-win32-linkage check-clang check-rebuild check-stamps check-fiber-defects check-loop-defects check-base64-defects check-utf-defects check-sanitizer-build
+TEST_GATES ?= check-symbols check-win32-parse check-win32-linkage check-clang check-rebuild check-stamps check-fiber-defects check-loop-defects check-network-defects check-base64-defects check-utf-defects check-sanitizer-build
 
 # Used by check-clang. Empty when clang is not installed, which that
 # target reports rather than failing over.
@@ -402,7 +403,7 @@ CLANG := $(shell command -v clang 2>/dev/null)
 # Sources whose #ifdef _WIN32 bodies are parse-checked. Add a file here in
 # the same commit that gives it a Windows branch, or the branch ships
 # untokenised.
-WIN32_PARSE_SOURCES := src/atomic_wait.c src/cond.c src/once.c src/rwlock.c src/error.c src/tls.c src/env.c src/library.c src/filelock.c src/mmap.c src/subprocess.c src/fiber.c src/socket.c src/loop.c src/pool.c src/managed-pool.c
+WIN32_PARSE_SOURCES := src/atomic_wait.c src/clock.c src/cond.c src/once.c src/rwlock.c src/error.c src/tls.c src/env.c src/library.c src/filelock.c src/mmap.c src/subprocess.c src/fiber.c src/socket.c src/loop.c src/pool.c src/managed-pool.c
 
 
 
@@ -415,7 +416,7 @@ all: $(APP_DIR)/$(TARGET) ## Build the shared library
 # Dependency Inclusion
 ####################################################################
 # Compiler-generated .d files (see -MMD -MP -MF in compile commands).
-TEST_NAMES := test-macros test-type test-cond test-once test-rwlock test-error test-utf test-utf-n test-tls test-env test-library test-filelock test-atomic test-barrier test-mmap test-subprocess test-memory test-memory-inline test-hash test-mutex test-random test-semaphore test-string test-base64 test-thread test-vector test-array test-allocator test-safemath test-safemath-portable test-pool test-sequencer test-fiber test-socket test-loop test-path test-file test-dir
+TEST_NAMES := test-macros test-type test-cond test-once test-rwlock test-error test-utf test-utf-n test-tls test-env test-library test-filelock test-atomic test-barrier test-mmap test-subprocess test-memory test-memory-inline test-hash test-mutex test-random test-semaphore test-string test-base64 test-thread test-vector test-array test-allocator test-safemath test-safemath-portable test-pool test-sequencer test-fiber test-socket test-loop test-clock test-path test-file test-dir
 TEST_BINARIES := $(foreach t,$(TEST_NAMES),$(APP_DIR)/$(t)$(EXE_EXTENSION))
 TEST_DEPFILES := $(addprefix $(APP_DIR)/,$(TEST_NAMES:%=%.d))
 DEPFILES := $(LIBOBJECTS:.o=.d) $(TEST_DEPFILES)
@@ -745,6 +746,11 @@ $(APP_DIR)/test-loop$(EXE_EXTENSION): test/test-loop.cpp $(FLAGS_STAMP) | $(APP_
 	@printf "\n### Compiling Loop Test ###\n"
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(INCLUDE) -MMD -MP -MF $(APP_DIR)/test-loop.d -o $@ $< $(LDFLAGS) $(TESTFLAGS) $(CUTILLIBRARY)
+
+$(APP_DIR)/test-clock$(EXE_EXTENSION): test/test-clock.cpp $(FLAGS_STAMP) | $(APP_DIR)/$(TARGET)
+	@printf "\n### Compiling Clock Test ###\n"
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDE) -MMD -MP -MF $(APP_DIR)/test-clock.d -o $@ $< $(LDFLAGS) $(TESTFLAGS) $(CUTILLIBRARY)
 
 $(APP_DIR)/test-file$(EXE_EXTENSION): test/test-file.cpp $(FLAGS_STAMP) | $(APP_DIR)/$(TARGET)
 	@printf "\n### Compiling File Test ###\n"
@@ -1268,7 +1274,7 @@ test-ubsan: test-asan
 # that is here to watch the synchronisation primitives themselves. Add a name
 # here once its test is expected to be clean under TSan.
 
-TSAN_TEST_NAMES := test-mutex test-cond test-barrier test-once test-rwlock test-tls test-atomic test-semaphore test-thread test-pool test-sequencer test-fiber test-socket test-loop
+TSAN_TEST_NAMES := test-mutex test-cond test-barrier test-once test-rwlock test-tls test-atomic test-semaphore test-thread test-pool test-sequencer test-fiber test-socket test-loop test-clock
 
 TSAN_FLAGS := -fsanitize=thread -fno-omit-frame-pointer -g $(SAN_OPT_CFLAGS)
 
@@ -1653,6 +1659,66 @@ else
 		printf "  ASan arm SKIPPED: no ASan runtime to preload (CC is not gcc); nothing was checked there\n"; \
 	fi; \
 	printf "\033[0;32mEvery planted loop defect that could be run was caught.\033[0m\n"
+endif
+
+# ---------------------------------------------------------------------------
+# The network gate, and the defects it plants
+#
+# The clock, the resolver and socket adoption, each the same way the loop
+# gate does it: build the library again with one deliberate defect compiled
+# into one source file (a GCU_<MODULE>_PLANT_* macro, which no ordinary build
+# defines), run the one test that carries that defect against the real
+# library and require it to pass, then against the planted one and require it
+# to fail:
+#
+#   clock-backwards   the clock's seconds are scaled by a million, not a
+#                     billion, so the reading falls back at every second
+#                     boundary: the test that reads across one must fail.
+#
+# Each entry of NETWORK_PLANTS is name:source:MACRO; the arms below name the
+# test and what its failure looks like.  test/check-loop-defects.sh is the
+# arm, shared with the loop gate.  Linux only, as the loop gate is.
+# ---------------------------------------------------------------------------
+
+NETWORK_PLANTS := clock-backwards:clock:GCU_CLOCK_PLANT_BACKWARDS
+
+define NETWORK_PLANT_RULE
+$(APP_DIR)/plant-net-$(1)/$(2).o: src/$(2).c $(FLAGS_STAMP) \
+		| $(BUILD_DIR)/include/$(SUITE)/$(PROJECT)/float.h \
+		  $(BUILD_DIR)/include/$(SUITE)/$(PROJECT)/libver_gen.h
+	@printf "\n### Compiling $(2).c with $(3) planted ###\n"
+	@mkdir -p $$(@D)
+	$$(CC) $$(CFLAGS) -D$(3) $$(INCLUDE) -c $$< -o $$@ $$(OS_SPECIFIC_COMPILE_FLAGS)
+
+$(APP_DIR)/plant-net-$(1)/$(TARGET): $(APP_DIR)/plant-net-$(1)/$(2).o \
+		$(filter-out $(OBJ_DIR)/$(2).o,$(LIBOBJECTS)) $(FLAGS_STAMP)
+	@printf "\n### Linking a library with $(3) planted ###\n"
+	@mkdir -p $$(@D)
+	$$(CC) $$(CFLAGS) $$(OS_SPECIFIC_LINK_FLAGS) -o $$@ $(APP_DIR)/plant-net-$(1)/$(2).o $(filter-out $(OBJ_DIR)/$(2).o,$(LIBOBJECTS)) $$(LDFLAGS) $$(OS_SPECIFIC_LIBRARY_NAME_FLAG)
+	@ln -f -s $(TARGET) $(APP_DIR)/plant-net-$(1)/$(SO_NAME)
+	@ln -f -s $(SO_NAME) $(APP_DIR)/plant-net-$(1)/$(BASE_NAME)
+endef
+$(foreach p,$(NETWORK_PLANTS),$(eval $(call NETWORK_PLANT_RULE,$(word 1,$(subst :, ,$(p))),$(word 2,$(subst :, ,$(p))),$(word 3,$(subst :, ,$(p))))))
+
+NETWORK_PLANT_LIBS := $(foreach p,$(NETWORK_PLANTS),$(APP_DIR)/plant-net-$(word 1,$(subst :, ,$(p)))/$(TARGET))
+
+.PHONY: check-network-defects
+check-network-defects: ## Plant each way the clock, resolver and socket adoption can be wrong and require the tests to notice
+ifeq ($(OS_NAME), Linux)
+check-network-defects: $(APP_DIR)/$(TARGET) $(APP_DIR)/test-clock$(EXE_EXTENSION) \
+		$(NETWORK_PLANT_LIBS)
+endif
+check-network-defects:
+	@printf "\n### Planting each clock, resolver and adoption defect; the tests must report it ###\n"
+ifneq ($(OS_NAME), Linux)
+	@printf "check-network-defects: SKIPPED (Linux only); nothing was checked\n"
+else
+	@set -e; \
+	sh test/check-loop-defects.sh "clock-backwards (seconds scaled wrong)" \
+		$(APP_DIR)/test-clock "$(APP_DIR)" "$(APP_DIR)/plant-net-clock-backwards" \
+		'FAILED +\] ClockTest\.NeverMovesBackwardsAcrossSecondBoundaries' \
+		LD_PRELOAD= GTEST_FILTER='ClockTest.NeverMovesBackwardsAcrossSecondBoundaries'; \
+	printf "\033[0;32mEvery planted network defect was caught.\033[0m\n"
 endif
 
 clean: ## Remove all contents of the build directories.

@@ -1,7 +1,8 @@
 # The event loop and sockets
 
 **Status:** Implemented.  `include/ghoti.io/cutil/socket.h`,
-`include/ghoti.io/cutil/loop.h`, `src/socket.c`, `src/loop.c`.
+`include/ghoti.io/cutil/loop.h`, `include/ghoti.io/cutil/clock.h`,
+`src/socket.c`, `src/loop.c`, `src/clock.c`.
 
 ## 1. What it is
 
@@ -125,6 +126,21 @@ return `GCU_LOOP_ERR_OOM`, and the record is then idle.  There are no
 periodic timers: start another from the callback, which is allowed, because
 the record is idle when its callback is entered.
 
+The clock is public, as `clock.h`: `gcu_clock_monotonic_ns()` and
+`gcu_clock_monotonic_ms()`.  A caller that keeps deadlines of its own (a
+connection's idle time, a request's limit) needs them on the same clock the
+timers run on, or a timer started for "the time left" can fire before the
+deadline it was started for has passed, by however far the two clocks have
+drifted.  So the loop reads that clock and nothing else.  It is
+`CLOCK_MONOTONIC` on POSIX and the performance counter on Windows, read from
+any thread, and it never fails on a platform the library builds for, so it
+has no error to report.  The Windows frequency is read on every call rather
+than cached in a static two threads could race to fill, and the counter is
+split into seconds and remainder before it is scaled, because the counter
+times a billion overflows 64 bits within weeks.  Whether time spent
+suspended counts is the platform's choice (Linux does not count it, Windows
+does) and is stated, not hidden.
+
 ### 2.5 The fiber helper
 
 `gcu_loop_fiber_wait(op)` suspends the running fiber until the operation
@@ -246,6 +262,9 @@ loop (the test waits in the OS with no timeout, so the hang guard names it), a
 cancel that reports before the loop has let go of the buffer (a test that the
 callback has not run when cancel returns, and an AddressSanitizer run that
 frees the buffer in the completion and then sends data) and a timer queue
-ordered by start.  `suite/tools/xwin/loop.sh` and `suite/tools/xarch/loop.sh` plant the
+ordered by start.  `make check-network-defects` does the same for the clock:
+a build whose seconds are scaled by a million instead of a billion falls back
+at every second boundary, and the test that reads across one must fail.
+`suite/tools/xwin/loop.sh` and `suite/tools/xarch/loop.sh` plant the
 same defects against the Windows arm and the aarch64 build.  The measurements
 and what was found are in `notes/cutil/event-loop.md`.
