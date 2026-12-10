@@ -182,8 +182,8 @@ TEST_F(ClockTest, TheTimeUntilADeadlineIsZeroOnceItHasPassed) {
   EXPECT_LE(left, 60000u);
   EXPECT_GE(left, 59000u);
   // Past the 32 bits a Windows `unsigned long` holds (49.7 days).
-  uint64_t far = gcu_clock_ms_until(now + 60LL * 86400 * 1000);
-  EXPECT_GT(far, (uint64_t)UINT32_MAX);
+  uint64_t distant = gcu_clock_ms_until(now + 60LL * 86400 * 1000);
+  EXPECT_GT(distant, (uint64_t)UINT32_MAX);
 }
 
 TEST_F(ClockTest, ATimerForAPassedDeadlineFiresAtOnceAndOneForAFarOneWaits) {
@@ -204,13 +204,13 @@ TEST_F(ClockTest, ATimerForAPassedDeadlineFiresAtOnceAndOneForAFarOneWaits) {
 
   // Sixty days: more than 32 bits of milliseconds, and it must not wrap to
   // something short.
-  Fired far;
-  gcu_loop_op_init(&far.op, recordFiring, &far);
-  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_timer_start(loop, &far.op,
+  Fired distant;
+  gcu_loop_op_init(&distant.op, recordFiring, &distant);
+  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_timer_start(loop, &distant.op,
     gcu_clock_ms_until(gcu_clock_monotonic_ms() + 60LL * 86400 * 1000)));
   ASSERT_EQ(GCU_LOOP_OK, gcu_loop_run_once(loop, 50));
-  EXPECT_LT(far.at_ns, 0);
-  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_cancel(loop, &far.op));
+  EXPECT_LT(distant.at_ns, 0);
+  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_cancel(loop, &distant.op));
   EXPECT_EQ(GCU_LOOP_OK, gcu_loop_run_once(loop, 0));
   EXPECT_EQ(GCU_LOOP_OK, gcu_loop_destroy(loop));
 }
