@@ -61,8 +61,14 @@
 #endif
 
 #ifndef _WIN32
+#include <arpa/inet.h>
+#include <cerrno>
 #include <csignal>
+#include <fcntl.h>
 #include <malloc.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1598,6 +1604,120 @@ TEST_F(LoopTest, RunningOutOfAddressSpaceIsAnErrorNotACrashOrALeak) {
   ASSERT_TRUE(WIFEXITED(status)) << "status " << status;
   EXPECT_EQ(0, WEXITSTATUS(status)) << "see the child's output above"
     << " (127: /proc/self/exe could not be run)";
+}
+
+const char * const kAdoptChild = "GCU_TEST_LOOP_ADOPT_CHILD";
+
+/** In the exec'd child: adopt the inherited listener, accept, answer. */
+void adoptChildBody(const char * spec) {
+  int inherited = -1;
+  int withheld = -1;
+  ASSERT_EQ(2, sscanf(spec, "%d,%d", &inherited, &withheld));
+  // The listener not made inheritable was closed by the exec.
+  errno = 0;
+  EXPECT_EQ(-1, fcntl(withheld, F_GETFD));
+  EXPECT_EQ(EBADF, errno) << "a socket not made inheritable crossed exec";
+  GCU_Socket * listener = nullptr;
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_adopt(
+    &listener, inherited, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+  EXPECT_EQ(GCU_SOCKET_IPV4, gcu_socket_family(listener));
+  GCU_Loop * loop = nullptr;
+  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_create(&loop, nullptr));
+  GCU_Loop_Op accepting;
+  gcu_loop_op_init(&accepting, nullptr, nullptr);
+  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_accept(loop, &accepting, listener));
+  for (int i = 0; i < 1000 && gcu_loop_op_is_pending(&accepting); ++i) {
+    gcu_loop_run_once(loop, 10);
+  }
+  ASSERT_FALSE(gcu_loop_op_is_pending(&accepting));
+  ASSERT_EQ(GCU_LOOP_OK, accepting.result.status);
+  GCU_Socket * connection = accepting.result.accepted;
+  ASSERT_NE(nullptr, connection);
+  GCU_Loop_Op writing;
+  gcu_loop_op_init(&writing, nullptr, nullptr);
+  ASSERT_EQ(GCU_LOOP_OK,
+    gcu_loop_write(loop, &writing, connection, "adopted", 7));
+  for (int i = 0; i < 1000 && gcu_loop_op_is_pending(&writing); ++i) {
+    gcu_loop_run_once(loop, 10);
+  }
+  EXPECT_EQ(GCU_LOOP_OK, writing.result.status);
+  EXPECT_EQ(7u, writing.result.bytes);
+  gcu_socket_close(connection);
+  gcu_loop_destroy(loop);
+  gcu_socket_close(listener);
+}
+
+TEST(LoopAdoption, AListenerPassedAcrossExecIsAdoptedAndAccepts) {
+  // The restart-in-place round trip: a listener made inheritable, an exec,
+  // and the new program adopting it and serving a connection through its
+  // loop.  A second listener, left not inheritable, must not cross.
+#ifdef GCU_TEST_HAVE_VALGRIND_H
+  if (RUNNING_ON_VALGRIND) {
+    GTEST_SKIP() << "/proc/self/exe is Valgrind itself";
+  }
+#endif
+  if (const char * spec = getenv(kAdoptChild)) {
+    adoptChildBody(spec);
+    return;
+  }
+  GCU_Socket * listener = nullptr;
+  GCU_Socket * withheld = nullptr;
+  GCU_Socket_Address loopback;
+  ASSERT_EQ(GCU_SOCKET_OK,
+    gcu_socket_address_loopback(&loopback, GCU_SOCKET_IPV4, 0));
+  for (GCU_Socket ** s : {&listener, &withheld}) {
+    ASSERT_EQ(GCU_SOCKET_OK,
+      gcu_socket_create(s, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM, nullptr));
+    ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_bind(*s, &loopback));
+    ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_listen(*s, 4));
+  }
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_set_inheritable(listener, true));
+  GCU_Socket_Address bound;
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_local_address(listener, &bound));
+  char spec[64];
+  snprintf(spec, sizeof(spec), "%d,%d", (int)gcu_socket_native(listener),
+    (int)gcu_socket_native(withheld));
+  fflush(nullptr);
+  pid_t pid = fork();
+  if (pid == 0) {
+    setenv(kAdoptChild, spec, 1);
+    execl("/proc/self/exe", "test-loop",
+      "--gtest_filter=LoopAdoption.AListenerPassedAcrossExecIsAdoptedAndAccepts",
+      "--gtest_brief=1", static_cast<char *>(nullptr));
+    _exit(127);
+  }
+  ASSERT_GT(pid, 0);
+  // The parent's copies stay open until the child has the listener; closing
+  // them now leaves the child's the only one, as in a restart.
+  gcu_socket_close(listener);
+  gcu_socket_close(withheld);
+
+  int client = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(client, 0);
+  struct sockaddr_in to;
+  memset(&to, 0, sizeof(to));
+  to.sin_family = AF_INET;
+  to.sin_port = htons(bound.port);
+  memcpy(&to.sin_addr, bound.bytes, 4);
+  // The listener is already listening, so the connection completes from the
+  // backlog whether or not the child has adopted it yet.
+  ASSERT_EQ(0, ::connect(client, (struct sockaddr *)&to, sizeof(to)));
+  struct timeval wait = {10, 0};
+  setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
+  char reply[16] = {0};
+  size_t have = 0;
+  while (have < 7) {
+    ssize_t n = ::recv(client, reply + have, sizeof(reply) - 1 - have, 0);
+    if (n <= 0) break;
+    have += (size_t)n;
+  }
+  ::close(client);
+  int status = 0;
+  ASSERT_EQ(pid, waitpid(pid, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status)) << "status " << status;
+  EXPECT_EQ(0, WEXITSTATUS(status)) << "see the child's output above"
+    << " (127: /proc/self/exe could not be run)";
+  EXPECT_EQ(std::string("adopted"), std::string(reply, have));
 }
 #endif
 

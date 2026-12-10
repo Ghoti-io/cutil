@@ -459,6 +459,9 @@ typedef struct {
  * Ask the OS what @p native is, and check it against @p as.  Changes
  * nothing.
  */
+/** MPTCP's protocol number (RFC 8684 has none; Linux assigns 262). */
+#define GCU_SOCKET_IPPROTO_MPTCP_ 262
+
 static GCU_Socket_Result gcu_socket_probe(uintptr_t native,
   GCU_Socket_Adopt_As as, GCU_Socket_Probe * out) {
   memset(out, 0, sizeof(*out));
@@ -473,6 +476,7 @@ static GCU_Socket_Result gcu_socket_probe(uintptr_t native,
   }
   int af = info.iAddressFamily;
   int kind = info.iSocketType;
+  int protocol = info.iProtocol;
 #else
   int fd = (int)native;
   int kind = 0;
@@ -497,6 +501,14 @@ static GCU_Socket_Result gcu_socket_probe(uintptr_t native,
     }
     af = storage.ss_family;
   }
+  // 0 when the OS cannot say (no SO_PROTOCOL, as on macOS): not checked.
+  int protocol = 0;
+#ifdef SO_PROTOCOL
+  length = sizeof(protocol);
+  if (getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &length) < 0) {
+    protocol = 0;
+  }
+#endif
 #endif
   // The type first: asked for a listener and handed a datagram socket, the
   // caller is told the handle is wrong, not that its family is unsupported.
@@ -520,6 +532,20 @@ static GCU_Socket_Result gcu_socket_probe(uintptr_t native,
   }
   else {
     return GCU_SOCKET_ERR_UNSUPPORTED;
+  }
+  // The protocol, where the OS reports it.  The library speaks TCP on a
+  // stream socket and UDP on a datagram one; an SCTP stream socket or an
+  // ICMP ("ping") datagram socket has the same family and type and would
+  // misbehave only once used.  MPTCP is TCP's own extension, with TCP's
+  // interface by design, and a service manager can hand one out as a
+  // listener, so it is taken as TCP.
+  if (protocol != 0) {
+    bool spoken = out->type == GCU_SOCKET_STREAM
+      ? protocol == IPPROTO_TCP || protocol == GCU_SOCKET_IPPROTO_MPTCP_
+      : protocol == IPPROTO_UDP;
+    if (!spoken) {
+      return GCU_SOCKET_ERR_UNSUPPORTED;
+    }
   }
 
   if (out->type == GCU_SOCKET_STREAM) {

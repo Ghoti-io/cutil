@@ -281,6 +281,37 @@ so.
 taken out, and requires the test that offers a bound, unlistening socket as a
 listener to fail.
 
+**The protocol is checked where the OS reports it.** Family, type and the
+listening state do not tell a TCP listener from an SCTP one: both are
+`SOCK_STREAM` in `AF_INET`, both listen, and the SCTP one would fail only once
+traffic arrived. An ICMP ("ping") socket is `SOCK_DGRAM` in `AF_INET` just as
+a UDP one is. `SO_PROTOCOL` (Linux, FreeBSD) and `iProtocol` in
+`SO_PROTOCOL_INFOW` (Windows) give the protocol. A stream socket must be
+TCP, and a datagram socket UDP, or the adoption is `ERR_UNSUPPORTED`, as
+another family is. MPTCP is accepted as TCP: it is TCP's own extension,
+designed to present TCP's interface, and a service manager can hand out an
+MPTCP listener for a program written for TCP. UDP-Lite is refused, because
+its partial checksum coverage changes what a received datagram promises. On
+an OS without the option (macOS) the protocol is not checked. Tests offer an
+SCTP listener, an ICMP and a UDP-Lite datagram socket (refused) and an MPTCP
+listener (taken), each skipped where the kernel cannot make it.
+
+**What adoption changes is shared, and what it cannot see.** On POSIX,
+non-blocking mode (`O_NONBLOCK`) belongs to the open socket, not to the
+descriptor: every other descriptor for the same socket sees the change. That
+includes a `dup` in this process, the parent that forked this one, or a
+service manager still holding its copy. Close-on-exec is the descriptor's
+own. A test shows both on a `dup`. Adopting one handle twice, or adopting it
+and closing it elsewhere, is the caller's error, and nothing can detect it.
+A handle is a number, and the OS keeps no record of who believes they own
+it. The second close may then close an unrelated handle that has reused the
+number. The header says both.
+
+The round trip is tested whole on POSIX. A listener made inheritable crosses
+an `exec` of the test program, which adopts it, accepts a connection
+through its loop and writes on it. A second listener left not inheritable
+must be closed by the `exec`.
+
 ## 3. The Linux arm
 
 `epoll` with level-triggered registration, dropped whenever both of a

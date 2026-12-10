@@ -333,11 +333,27 @@ GCU_API GCU_Socket_Result gcu_socket_create(GCU_Socket ** out_socket,
  * The handle is checked before anything is changed: it must be an open
  * socket, of family IPv4 or IPv6, of the kind @p as names.  A listener must be
  * listening (`SO_ACCEPTCONN`); ::GCU_SOCKET_ADOPT_STREAM must be a stream
- * socket that is not.  Then it is made non-blocking and not inherited by
- * child processes, as gcu_socket_create() makes a socket.  Its other options
- * are left as they are (an adopted IPv6 socket keeps its `IPV6_V6ONLY`
- * setting, whatever it is).  The family and type are read from the OS and
- * reported by gcu_socket_family() and gcu_socket_type().
+ * socket that is not.  Where the OS reports a socket's protocol (Linux,
+ * FreeBSD and Windows do; macOS does not), a stream socket must be TCP (or
+ * MPTCP, which has TCP's interface) and a datagram socket UDP: an SCTP
+ * stream socket or an ICMP datagram socket is refused.  Then it is made
+ * non-blocking and not inherited by child processes, as gcu_socket_create()
+ * makes a socket.  Its other options are left as they are (an adopted IPv6
+ * socket keeps its `IPV6_V6ONLY` setting, whatever it is).  The family and
+ * type are read from the OS and reported by gcu_socket_family() and
+ * gcu_socket_type().
+ *
+ * Non-blocking is a property of the open socket, not of this process's
+ * descriptor for it: on POSIX every descriptor for the same socket, in this
+ * process (after `dup`) or in another (after `fork`, or the service manager
+ * still holding it), sees it non-blocking from then on.  A holder that
+ * expects to block on it must set blocking mode again for itself.
+ *
+ * Adopting one handle twice, or adopting a handle and then closing it
+ * elsewhere, is the caller's error and is not detected (a handle is a
+ * number, and the OS cannot say who else believes they own it): the two
+ * sockets would close it twice, the second time perhaps closing an
+ * unrelated handle that reused the number.
  *
  * On Windows the `SOCKET` must have been created overlapped (as `socket()`
  * and `WSASocketW` with `WSA_FLAG_OVERLAPPED` create one) for the loop to
@@ -355,8 +371,8 @@ GCU_API GCU_Socket_Result gcu_socket_create(GCU_Socket ** out_socket,
  *   @p as, ::GCU_SOCKET_NATIVE_INVALID, a handle that is not open or not a
  *   socket (the OS's code is left in gcu_error_last()), or a socket of the
  *   wrong type or the wrong listening state; ::GCU_SOCKET_ERR_UNSUPPORTED for
- *   a socket of another family (a Unix-domain socket, say), which this
- *   library cannot represent; ::GCU_SOCKET_ERR_OOM; or ::GCU_SOCKET_ERR_OS
+ *   a socket of another family (a Unix-domain socket, say) or protocol (SCTP,
+ *   ICMP), which this library cannot represent; ::GCU_SOCKET_ERR_OOM; or ::GCU_SOCKET_ERR_OS
  *   when the OS refused to make it non-blocking or not inherited (the
  *   handle's flags may then already be partly changed).
  */

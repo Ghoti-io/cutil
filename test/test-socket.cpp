@@ -23,6 +23,7 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -710,6 +711,83 @@ TEST_F(SocketTest, AdoptReportsAUnixDomainSocketAsUnsupported) {
     gcu_socket_adopt(&s, raw.n, GCU_SOCKET_ADOPT_STREAM, nullptr));
   EXPECT_EQ(nullptr, s);
   EXPECT_TRUE(stillOpen(raw.n));
+}
+
+/** A socket of @p type and @p protocol, or a skip when the kernel lacks it. */
+#define RAW_OR_SKIP(raw, af, type, protocol, what) \
+  do { \
+    (raw).n = ::socket((af), (type), (protocol)); \
+    if ((raw).n < 0) { \
+      GTEST_SKIP() << what " sockets cannot be made here: " << strerror(errno); \
+    } \
+  } while (0)
+
+#ifdef SO_PROTOCOL
+TEST_F(SocketTest, AdoptRefusesAnSctpStreamListener) {
+  // Same family, same type, listening: only the protocol says it is not TCP.
+  Raw raw;
+  RAW_OR_SKIP(raw, AF_INET, SOCK_STREAM, 132 /* IPPROTO_SCTP */, "SCTP");
+  struct sockaddr_in any;
+  memset(&any, 0, sizeof(any));
+  any.sin_family = AF_INET;
+  any.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(0, ::bind(raw.n, (struct sockaddr *)&any, sizeof(any)));
+  ASSERT_EQ(0, ::listen(raw.n, 4));
+  GCU_Socket * s = nullptr;
+  EXPECT_EQ(GCU_SOCKET_ERR_UNSUPPORTED,
+    gcu_socket_adopt(&s, raw.n, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+  EXPECT_EQ(nullptr, s);
+  EXPECT_TRUE(stillOpen(raw.n));
+  EXPECT_EQ(0, fcntl(raw.n, F_GETFL) & O_NONBLOCK) << "changed, then refused";
+}
+
+TEST_F(SocketTest, AdoptRefusesAnIcmpOrUdpLiteDatagramSocket) {
+  Raw icmp;
+  RAW_OR_SKIP(icmp, AF_INET, SOCK_DGRAM, IPPROTO_ICMP, "ICMP datagram");
+  GCU_Socket * s = nullptr;
+  EXPECT_EQ(GCU_SOCKET_ERR_UNSUPPORTED,
+    gcu_socket_adopt(&s, icmp.n, GCU_SOCKET_ADOPT_DATAGRAM, nullptr));
+  EXPECT_EQ(nullptr, s);
+  Raw lite;
+  RAW_OR_SKIP(lite, AF_INET, SOCK_DGRAM, 136 /* IPPROTO_UDPLITE */, "UDP-Lite");
+  EXPECT_EQ(GCU_SOCKET_ERR_UNSUPPORTED,
+    gcu_socket_adopt(&s, lite.n, GCU_SOCKET_ADOPT_DATAGRAM, nullptr));
+  EXPECT_EQ(nullptr, s);
+}
+
+TEST_F(SocketTest, AdoptTakesAnMptcpListenerAsTcp) {
+  Raw raw;
+  RAW_OR_SKIP(raw, AF_INET, SOCK_STREAM, 262 /* IPPROTO_MPTCP */, "MPTCP");
+  struct sockaddr_in any;
+  memset(&any, 0, sizeof(any));
+  any.sin_family = AF_INET;
+  any.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(0, ::bind(raw.n, (struct sockaddr *)&any, sizeof(any)));
+  ASSERT_EQ(0, ::listen(raw.n, 4));
+  Sock adopted;
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_adopt(
+    &adopted.s, raw.n, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+  raw.release();
+  EXPECT_EQ(GCU_SOCKET_STREAM, gcu_socket_type(adopted.s));
+}
+#endif
+
+TEST_F(SocketTest, AdoptMakesTheSocketNonBlockingForEveryDescriptorOfIt) {
+  // Documented, because it surprises: O_NONBLOCK belongs to the open socket,
+  // so a dup (or a parent that still holds it) sees the change.
+  Raw raw;
+  ASSERT_NO_FATAL_FAILURE(makeRawListener(raw, GCU_SOCKET_IPV4));
+  Raw other;
+  other.n = ::dup(raw.n);
+  ASSERT_GE(other.n, 0);
+  ASSERT_EQ(0, fcntl(other.n, F_GETFL) & O_NONBLOCK);
+  Sock adopted;
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_adopt(
+    &adopted.s, raw.n, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+  raw.release();
+  EXPECT_NE(0, fcntl(other.n, F_GETFL) & O_NONBLOCK);
+  // Close-on-exec, by contrast, is the descriptor's own.
+  EXPECT_EQ(0, fcntl(other.n, F_GETFD) & FD_CLOEXEC);
 }
 
 TEST_F(SocketTest, AdoptMakesTheHandleNonBlockingAndNotInherited) {

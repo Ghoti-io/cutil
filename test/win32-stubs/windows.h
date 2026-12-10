@@ -328,6 +328,7 @@ typedef int INT;
 #define SOCK_STREAM 1
 #define SOCK_DGRAM 2
 #define IPPROTO_TCP 6
+#define IPPROTO_UDP 17
 #define IPPROTO_IPV6 41
 #define SOL_SOCKET 0xffff
 #define SOMAXCONN 0x7fffffff
