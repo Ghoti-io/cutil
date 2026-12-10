@@ -1063,12 +1063,25 @@ struct GrownName {
   GCU_Thread original;
   std::atomic<int> newcomers{0};
   std::atomic<int> bad{0};
+  std::atomic<bool> held{false};
 };
 
 int grown_name_task(void * ctx) {
   GrownName * arg = (GrownName *)ctx;
   GCU_Thread self = gcu_thread_get_current_id();
   if (self == arg->original) {
+    // Hold the original worker until a grown one has run a task.  Sixteen
+    // empty tasks are otherwise drained by the original before a new worker
+    // has started, and the test fails with nothing wrong.  A grow that
+    // started no worker still fails it, after one wait.
+    if (arg->held.exchange(true)) {
+      return 0;
+    }
+    auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (arg->newcomers.load() == 0
+        && std::chrono::steady_clock::now() < end) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     return 0;
   }
 
