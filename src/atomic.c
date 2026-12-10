@@ -42,7 +42,7 @@
 // Interlocked operates on LONG and LONG64.  Every cast below is between
 // same-width integer types, checked by the static assertions here rather than
 // assumed: a silent width mismatch would make the operation non-atomic on
-// exactly the platform that cannot be tested from this workspace.
+// exactly the platform this library's own gates do not compile for.
 typedef char gcu_atomic_check_long[sizeof(LONG) == sizeof(int32_t) ? 1 : -1];
 typedef char gcu_atomic_check_ptr[sizeof(PVOID) == sizeof(void *) ? 1 : -1];
 
