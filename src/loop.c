@@ -59,6 +59,8 @@
  *     the buffer, which the caller is now free to release.
  *   - `GCU_LOOP_PLANT_TIMER_ORDER`: the timer queue is ordered by when a
  *     timer was started, not by when it is due.
+ *   - `GCU_LOOP_PLANT_OTHER_CLOCK`: the loop reads `CLOCK_MONOTONIC_COARSE`
+ *     instead of clock.h's clock (Linux only; `make check-network-defects`).
  */
 
 #include <limits.h>
@@ -227,7 +229,14 @@ bool gcu_loop_is_owner_(const GCU_Loop * loop) {
 // never fires a fraction of a millisecond early.
 //
 static int64_t gcu_loop_now(void) {
+#ifdef GCU_LOOP_PLANT_OTHER_CLOCK
+  // The planted defect: the loop on a clock of its own, coarser than clock.h.
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
+  return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+#else
   return gcu_clock_monotonic_ns();
+#endif
 }
 
 //
@@ -814,7 +823,7 @@ GCU_Loop_Result gcu_loop_recvfrom(GCU_Loop * loop, GCU_Loop_Op * op,
 }
 
 GCU_Loop_Result gcu_loop_timer_start(
-  GCU_Loop * loop, GCU_Loop_Op * op, unsigned long delay_ms) {
+  GCU_Loop * loop, GCU_Loop_Op * op, uint64_t delay_ms) {
   GCU_Loop_Result result = gcu_loop_check(loop, op);
   if (result != GCU_LOOP_OK) {
     return result;
@@ -1954,7 +1963,7 @@ GCU_Loop_Result gcu_loop_recvfrom(GCU_Loop * loop, GCU_Loop_Op * op,
 }
 
 GCU_Loop_Result gcu_loop_timer_start(
-  GCU_Loop * loop, GCU_Loop_Op * op, unsigned long delay_ms) {
+  GCU_Loop * loop, GCU_Loop_Op * op, uint64_t delay_ms) {
   (void)delay_ms;
   return loop && op ? GCU_LOOP_ERR_UNSUPPORTED : GCU_LOOP_ERR_INVALID;
 }

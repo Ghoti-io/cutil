@@ -445,14 +445,16 @@ GCU_API GCU_Loop_Result gcu_loop_recvfrom(GCU_Loop * loop, GCU_Loop_Op * op,
  *
  * @param loop The loop.
  * @param op An initialised, idle record.
- * @param delay_ms Milliseconds from now, on a monotonic clock.  0 fires on
- *   the next iteration.
+ * @param delay_ms Milliseconds from now, on the monotonic clock of clock.h.
+ *   0 fires on the next iteration.  For a deadline, pass
+ *   gcu_clock_ms_until(deadline).  A delay longer than about 73 years (a
+ *   quarter of the clock's range) is shortened to that.
  * @return ::GCU_LOOP_OK; ::GCU_LOOP_ERR_INVALID; ::GCU_LOOP_ERR_THREAD;
  *   ::GCU_LOOP_ERR_STATE; or ::GCU_LOOP_ERR_OOM when the timer queue cannot
  *   grow.
  */
 GCU_API GCU_Loop_Result gcu_loop_timer_start(
-  GCU_Loop * loop, GCU_Loop_Op * op, unsigned long delay_ms);
+  GCU_Loop * loop, GCU_Loop_Op * op, uint64_t delay_ms);
 
 /**
  * Cancel an operation in flight.

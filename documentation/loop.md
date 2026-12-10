@@ -139,6 +139,18 @@ times a billion overflows 64 bits within weeks.  Whether time spent
 suspended counts is the platform's choice (Linux does not count it, Windows
 does) and is stated, not hidden.
 
+The time left until a deadline is `gcu_clock_ms_until(deadline)`, not a
+subtraction: `deadline - now` goes negative once the deadline has passed,
+and converted to the timer's unsigned delay that is decades.  The helper
+returns 0 for a passed deadline, so the timer fires on the next iteration.
+The delay is `uint64_t`, because `unsigned long` is 32 bits on Windows and
+wraps after 49.7 days.  A delay longer than about 73 years is shortened to
+that, since it would otherwise overflow the deadline's nanoseconds.  The
+clock's test runs many short timers and requires each to wait its full delay
+on this clock; `make check-network-defects` moves the loop to the coarse
+monotonic clock, whose reading lags by up to a tick, and requires that test
+to see a timer fire early.
+
 ### 2.5 The fiber helper
 
 `gcu_loop_fiber_wait(op)` suspends the running fiber until the operation

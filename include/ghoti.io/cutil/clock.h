@@ -26,8 +26,10 @@
  *
  * It is the clock the event loop's timers run on (loop.h), so a deadline
  * worked out from it and a timer started for the time left agree: a timer
- * started for `deadline - gcu_clock_monotonic_ms()` milliseconds fires no
- * earlier than gcu_clock_monotonic_ms() reaches `deadline`.
+ * started for gcu_clock_ms_until(deadline) milliseconds fires no earlier
+ * than gcu_clock_monotonic_ms() reaches `deadline`, and at once if it
+ * already has.  (Subtracting the reading from the deadline by hand goes
+ * negative once the deadline has passed, which is why the helper exists.)
  *
  * The value counts from an unspecified point (usually the machine's boot) and
  * means nothing on its own; only the difference between two readings does.
@@ -79,6 +81,16 @@ GCU_API int64_t gcu_clock_monotonic_ns(void);
  *   Never negative, and never fails.
  */
 GCU_API int64_t gcu_clock_monotonic_ms(void);
+
+/**
+ * The milliseconds left until a deadline on this clock, for
+ * gcu_loop_timer_start().
+ *
+ * @param deadline_ms A reading of gcu_clock_monotonic_ms() plus a timeout.
+ * @return `deadline_ms` minus gcu_clock_monotonic_ms(), or 0 when the
+ *   deadline has been reached or has passed.  Never fails.
+ */
+GCU_API uint64_t gcu_clock_ms_until(int64_t deadline_ms);
 
 #ifdef __cplusplus
 }

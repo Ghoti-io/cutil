@@ -637,6 +637,7 @@
 
 #define gcu_clock_monotonic_ns GHOTIIO_CUTIL(gcu_clock_monotonic_ns)
 #define gcu_clock_monotonic_ms GHOTIIO_CUTIL(gcu_clock_monotonic_ms)
+#define gcu_clock_ms_until GHOTIIO_CUTIL(gcu_clock_ms_until)
 
 #define gcu_socket_address_ipv4 GHOTIIO_CUTIL(gcu_socket_address_ipv4)
 #define gcu_socket_address_ipv6 GHOTIIO_CUTIL(gcu_socket_address_ipv6)

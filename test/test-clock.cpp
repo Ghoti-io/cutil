@@ -18,6 +18,7 @@
 
 #include "hang-guard.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -112,29 +113,105 @@ TEST_F(ClockTest, MovesAtTheRateOfRealTime) {
     20.0 * 1000000);
 }
 
+namespace {
+struct Fired {
+  GCU_Loop_Op op;
+  int64_t at_ns = -1;
+};
+
+void recordFiring(GCU_Loop_Op *, void * user) {
+  static_cast<Fired *>(user)->at_ns = gcu_clock_monotonic_ns();
+}
+
+bool runUntilFired(GCU_Loop * loop, const Fired & fired) {
+  auto end = steady_clock::now() + seconds(10);
+  while (fired.at_ns < 0 && steady_clock::now() < end) {
+    if (gcu_loop_run_once(loop, 10) != GCU_LOOP_OK) {
+      return false;
+    }
+  }
+  return fired.at_ns >= 0;
+}
+} // namespace
+
 TEST_F(ClockTest, LoopTimersRunOnThisClock) {
   if (!GCU_LOOP_SUPPORTED) {
     GTEST_SKIP() << "no event loop on this platform";
   }
-  // The contract clock.h states: a timer started for the time left until a
-  // deadline read from this clock fires no earlier than the clock reaches it.
+  // The contract clock.h states: a timer started for a delay never fires
+  // before this clock has advanced by that delay.  Timers only measure
+  // differences, so what separates this clock from another is rate and
+  // resolution:  a loop on a coarser clock, whose reading lags this one by up
+  // to a tick, finds a timer due while this clock is still short of the
+  // delay.  A loop that sleeps the delay out hides that (the sleep is real
+  // time), so each round waits on this clock until just short of the delay
+  // and then runs one iteration that does not sleep:  on this clock the
+  // timer is not due yet, on a lagging one it often is.
   GCU_Loop * loop = nullptr;
   ASSERT_EQ(GCU_LOOP_OK, gcu_loop_create(&loop, nullptr));
-  struct Fired {
-    GCU_Loop_Op op;
-    int64_t at = -1;
-  } fired;
-  gcu_loop_op_init(&fired.op, [](GCU_Loop_Op *, void * user) {
-    static_cast<Fired *>(user)->at = gcu_clock_monotonic_ms();
-  }, &fired);
-  int64_t deadline = gcu_clock_monotonic_ms() + 40;
-  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_timer_start(
-    loop, &fired.op, static_cast<unsigned long>(deadline - gcu_clock_monotonic_ms())));
-  auto end = steady_clock::now() + seconds(10);
-  while (fired.at < 0 && steady_clock::now() < end) {
-    ASSERT_EQ(GCU_LOOP_OK, gcu_loop_run_once(loop, 10));
+  int early = 0;
+  int64_t worst_ns = 0;
+  for (int i = 0; i < 150; ++i) {
+    uint64_t delay_ms = 2 + i % 3;
+    Fired fired;
+    gcu_loop_op_init(&fired.op, recordFiring, &fired);
+    int64_t start_ns = gcu_clock_monotonic_ns();
+    ASSERT_EQ(GCU_LOOP_OK, gcu_loop_timer_start(loop, &fired.op, delay_ms));
+    int64_t probe_ns = start_ns + (int64_t)delay_ms * 1000000 - 300000;
+    while (gcu_clock_monotonic_ns() < probe_ns) {
+    }
+    ASSERT_EQ(GCU_LOOP_OK, gcu_loop_run_once(loop, 0));
+    ASSERT_TRUE(runUntilFired(loop, fired));
+    int64_t short_ns = (int64_t)delay_ms * 1000000 - (fired.at_ns - start_ns);
+    if (short_ns > 0) {
+      ++early;
+      worst_ns = std::max(worst_ns, short_ns);
+    }
   }
-  EXPECT_GE(fired.at, deadline);
+  EXPECT_EQ(0, early) << "timers fired before this clock had advanced by "
+    "their delay, by as much as " << worst_ns << " ns";
+  EXPECT_EQ(GCU_LOOP_OK, gcu_loop_destroy(loop));
+}
+
+TEST_F(ClockTest, TheTimeUntilADeadlineIsZeroOnceItHasPassed) {
+  int64_t now = gcu_clock_monotonic_ms();
+  EXPECT_EQ(0u, gcu_clock_ms_until(now - 1));
+  EXPECT_EQ(0u, gcu_clock_ms_until(now - 1000000));
+  EXPECT_EQ(0u, gcu_clock_ms_until(INT64_MIN));
+  uint64_t left = gcu_clock_ms_until(now + 60000);
+  EXPECT_LE(left, 60000u);
+  EXPECT_GE(left, 59000u);
+  // Past the 32 bits a Windows `unsigned long` holds (49.7 days).
+  uint64_t far = gcu_clock_ms_until(now + 60LL * 86400 * 1000);
+  EXPECT_GT(far, (uint64_t)UINT32_MAX);
+}
+
+TEST_F(ClockTest, ATimerForAPassedDeadlineFiresAtOnceAndOneForAFarOneWaits) {
+  if (!GCU_LOOP_SUPPORTED) {
+    GTEST_SKIP() << "no event loop on this platform";
+  }
+  GCU_Loop * loop = nullptr;
+  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_create(&loop, nullptr));
+  // The recipe this replaces, `deadline - now` cast to the delay's type,
+  // turns a passed deadline into a delay of decades.
+  Fired passed;
+  gcu_loop_op_init(&passed.op, recordFiring, &passed);
+  int64_t deadline = gcu_clock_monotonic_ms() - 5;
+  ASSERT_EQ(GCU_LOOP_OK,
+    gcu_loop_timer_start(loop, &passed.op, gcu_clock_ms_until(deadline)));
+  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_run_once(loop, 1000));
+  EXPECT_GE(passed.at_ns, 0) << "a timer for a passed deadline did not fire";
+
+  // Sixty days: more than 32 bits of milliseconds, and it must not wrap to
+  // something short.
+  Fired far;
+  gcu_loop_op_init(&far.op, recordFiring, &far);
+  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_timer_start(loop, &far.op,
+    gcu_clock_ms_until(gcu_clock_monotonic_ms() + 60LL * 86400 * 1000)));
+  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_run_once(loop, 50));
+  EXPECT_LT(far.at_ns, 0);
+  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_cancel(loop, &far.op));
+  EXPECT_EQ(GCU_LOOP_OK, gcu_loop_run_once(loop, 0));
   EXPECT_EQ(GCU_LOOP_OK, gcu_loop_destroy(loop));
 }
 

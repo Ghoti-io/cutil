@@ -76,6 +76,11 @@ int64_t gcu_clock_monotonic_ns(void) {
 #endif
 }
 
+uint64_t gcu_clock_ms_until(int64_t deadline_ms) {
+  int64_t now = gcu_clock_monotonic_ms();
+  return deadline_ms <= now ? 0 : (uint64_t)(deadline_ms - now);
+}
+
 int64_t gcu_clock_monotonic_ms(void) {
   return gcu_clock_monotonic_ns() / INT64_C(1000000);
 }

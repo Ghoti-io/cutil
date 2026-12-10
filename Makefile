@@ -1680,6 +1680,9 @@ endif
 #   clock-backwards   the clock's seconds are scaled by a million, not a
 #                     billion, so the reading falls back at every second
 #                     boundary: the test that reads across one must fail.
+#   loop-other-clock  the loop reads CLOCK_MONOTONIC_COARSE instead of the
+#                     clock of clock.h: the test that times many short timers
+#                     with clock.h's clock must see one fire early.
 #   adopt-any-listener  adoption takes a stream socket that is not listening
 #                     as a listener: the test that offers a bound, unlistening
 #                     socket as one must fail.
@@ -1696,6 +1699,7 @@ endif
 # ---------------------------------------------------------------------------
 
 NETWORK_PLANTS := clock-backwards:clock:GCU_CLOCK_PLANT_BACKWARDS \
+	loop-other-clock:loop:GCU_LOOP_PLANT_OTHER_CLOCK \
 	adopt-any-listener:socket:GCU_SOCKET_PLANT_ADOPT_ANY_LISTENER \
 	resolver-wrong-thread:resolver:GCU_RESOLVER_PLANT_WRONG_THREAD \
 	resolver-cancel-waits:resolver:GCU_RESOLVER_PLANT_CANCEL_WAITS
@@ -1737,6 +1741,10 @@ else
 		$(APP_DIR)/test-clock "$(APP_DIR)" "$(APP_DIR)/plant-net-clock-backwards" \
 		'FAILED +\] ClockTest\.NeverMovesBackwardsAcrossSecondBoundaries' \
 		LD_PRELOAD= GTEST_FILTER='ClockTest.NeverMovesBackwardsAcrossSecondBoundaries'; \
+	sh test/check-loop-defects.sh "loop-other-clock (coarser loop clock)" \
+		$(APP_DIR)/test-clock "$(APP_DIR)" "$(APP_DIR)/plant-net-loop-other-clock" \
+		'FAILED +\] ClockTest\.LoopTimersRunOnThisClock' \
+		LD_PRELOAD= GTEST_FILTER='ClockTest.LoopTimersRunOnThisClock'; \
 	sh test/check-loop-defects.sh "adopt-any-listener (no listening check)" \
 		$(APP_DIR)/test-socket "$(APP_DIR)" "$(APP_DIR)/plant-net-adopt-any-listener" \
 		'FAILED +\] SocketTest\.AdoptRefusesASocketThatIsNotListeningAsAListener' \
