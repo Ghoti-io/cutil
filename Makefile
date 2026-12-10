@@ -1692,6 +1692,9 @@ endif
 #   resolver-cancel-waits  cancelling a lookup that is in the system's
 #                     resolver waits for it to return: the test that holds the
 #                     lookup there and cancels it must fail.
+#   resolver-free-refused  a lookup whose post the loop refused is freed while
+#                     its record still names it: the test that counts the
+#                     lookup's memory across a refused post must fail.
 #
 # Each entry of NETWORK_PLANTS is name:source:MACRO; the arms below name the
 # test and what its failure looks like.  test/check-loop-defects.sh is the
@@ -1702,7 +1705,8 @@ NETWORK_PLANTS := clock-backwards:clock:GCU_CLOCK_PLANT_BACKWARDS \
 	loop-other-clock:loop:GCU_LOOP_PLANT_OTHER_CLOCK \
 	adopt-any-listener:socket:GCU_SOCKET_PLANT_ADOPT_ANY_LISTENER \
 	resolver-wrong-thread:resolver:GCU_RESOLVER_PLANT_WRONG_THREAD \
-	resolver-cancel-waits:resolver:GCU_RESOLVER_PLANT_CANCEL_WAITS
+	resolver-cancel-waits:resolver:GCU_RESOLVER_PLANT_CANCEL_WAITS \
+	resolver-free-refused:resolver:GCU_RESOLVER_PLANT_FREE_REFUSED
 
 define MODULE_PLANT_RULE
 $(APP_DIR)/plant-$(1)/$(2).o: src/$(2).c $(FLAGS_STAMP) \
@@ -1757,6 +1761,10 @@ else
 		$(APP_DIR)/test-resolver "$(APP_DIR)" "$(APP_DIR)/plant-net-resolver-cancel-waits" \
 		'FAILED +\] ResolverTest\.CancelReturnsWhileTheLookupIsStillInTheSystemCall' \
 		LD_PRELOAD= GTEST_FILTER='ResolverTest.CancelReturnsWhileTheLookupIsStillInTheSystemCall'; \
+	sh test/check-loop-defects.sh "resolver-free-refused (refused post freed)" \
+		$(APP_DIR)/test-resolver "$(APP_DIR)" "$(APP_DIR)/plant-net-resolver-free-refused" \
+		'FAILED +\] ResolverTest\.ARefusedPostLeavesTheLookupPendingUntilItIsCanceled' \
+		LD_PRELOAD= GTEST_FILTER='ResolverTest.ARefusedPostLeavesTheLookupPendingUntilItIsCanceled'; \
 	printf "\033[0;32mEvery planted network defect was caught.\033[0m\n"
 endif
 

@@ -193,6 +193,40 @@ string text(const GCU_Socket_Address & a) {
   return buffer;
 }
 
+/** Counts allocations, so a test can see the last free. */
+struct Counting {
+  atomic<long> live{0};
+  atomic<int> failNext{0};
+};
+void * countMalloc(void * ctx, size_t size) {
+  Counting * c = static_cast<Counting *>(ctx);
+  if (c->failNext.exchange(0)) return nullptr;
+  ++c->live;
+  return malloc(size);
+}
+void * countCalloc(void * ctx, size_t n, size_t size) {
+  Counting * c = static_cast<Counting *>(ctx);
+  if (c->failNext.exchange(0)) return nullptr;
+  ++c->live;
+  return calloc(n, size);
+}
+void * countRealloc(void * ctx, void * p, size_t size) {
+  Counting * c = static_cast<Counting *>(ctx);
+  if (!p) ++c->live;
+  return realloc(p, size);
+}
+void countFree(void * ctx, void * p) {
+  Counting * c = static_cast<Counting *>(ctx);
+  if (p) --c->live;
+  free(p);
+}
+
+/** Runs a function when it goes out of scope. */
+struct AtExit {
+  std::function<void()> run;
+  ~AtExit() { run(); }
+};
+
 class ResolverTest : public ghoti_test::HangGuarded<60> {
 protected:
   GCU_Loop * loop = nullptr;
@@ -205,6 +239,28 @@ protected:
       GTEST_SKIP() << "no event loop on this platform";
     }
     ASSERT_EQ(GCU_LOOP_OK, gcu_loop_create(&loop, nullptr));
+  }
+
+  /**
+   * Destroy the resolver and wait for its threads to return every block to
+   * @p counts.  A test whose allocator lives on its stack runs this before
+   * returning (through an AtExit, so an ASSERT's early return does too):
+   * TearDown runs after the allocator is gone.
+   */
+  void releaseInto(Counting & counts) {
+    script.open();
+    gcu_resolver_destroy(resolver);
+    resolver = nullptr;
+    auto end = steady_clock::now() + seconds(10);
+    while (counts.live.load() != 0 && steady_clock::now() < end) {
+      if (loop) {
+        gcu_loop_run_once(loop, 2);
+      }
+      else {
+        this_thread::sleep_for(milliseconds(2));
+      }
+    }
+    EXPECT_EQ(0, counts.live.load()) << "blocks outlived the resolver";
   }
 
   void TearDown() override {
@@ -231,7 +287,8 @@ protected:
 
   /** A resolver answering through the script, with these limits. */
   void scripted(size_t running = 8, size_t queued = 256, size_t addresses = 64,
-      const GCU_Allocator * allocator = nullptr) {
+      const GCU_Allocator * allocator = nullptr,
+      GCU_Resolver_Post post = nullptr) {
     GCU_Resolver_Config config;
     gcu_resolver_config_default(&config);
     config.max_running = running;
@@ -240,6 +297,7 @@ protected:
     config.query = &Script::query;
     config.query_data = &script;
     config.allocator = allocator;
+    config.post = post;
     ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_create(&resolver, &config));
   }
 
@@ -433,32 +491,84 @@ TEST_F(ResolverTest, AQueuedLookupCanceledLeavesTheQueueAtOnce) {
   EXPECT_EQ(1, script.entered) << "a canceled queued lookup was still asked";
 }
 
-/** Counts allocations, so a test can see the last free. */
-struct Counting {
-  atomic<long> live{0};
-  atomic<int> failNext{0};
-};
-void * countMalloc(void * ctx, size_t size) {
-  Counting * c = static_cast<Counting *>(ctx);
-  if (c->failNext.exchange(0)) return nullptr;
-  ++c->live;
-  return malloc(size);
+
+/** A post that the loop refuses, as when its wake fails. */
+GCU_Loop_Result refusePost(GCU_Loop *, GCU_Loop_Op *) {
+  return GCU_LOOP_ERR_OS;
 }
-void * countCalloc(void * ctx, size_t n, size_t size) {
-  Counting * c = static_cast<Counting *>(ctx);
-  if (c->failNext.exchange(0)) return nullptr;
-  ++c->live;
-  return calloc(n, size);
+
+TEST_F(ResolverTest, ARefusedPostLeavesTheLookupPendingUntilItIsCanceled) {
+  Counting counts;
+  GCU_Allocator alloc = {&counts, countMalloc, countCalloc, countRealloc,
+    countFree};
+  AtExit release{[&] { releaseInto(counts); }};
+  ASSERT_NO_FATAL_FAILURE(scripted(8, 256, 64, &alloc, refusePost));
+  long before = counts.live.load();
+  Look l;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(l, "both.test"));
+  ASSERT_TRUE(script.waitEntered(1));
+  // Once nothing is running, the post has been tried (the count drops and
+  // the post happen under one lock).
+  ASSERT_TRUE(drained());
+  settle(30);
+  EXPECT_EQ(0, l.calls.load());
+  // The lookup's memory is still there, because the record still names it;
+  // freeing it here is what left the record dangling.
+  ASSERT_EQ(before + 1, counts.live.load())
+    << "a refused answer's memory was freed while its record named it";
+  EXPECT_TRUE(gcu_resolver_lookup_is_pending(&l.lookup));
+  ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_lookup_cancel(&l.lookup));
+  EXPECT_FALSE(gcu_resolver_lookup_is_pending(&l.lookup));
+  EXPECT_EQ(before, counts.live.load());
+  EXPECT_EQ(GCU_RESOLVER_ERR_STATE, gcu_resolver_lookup_cancel(&l.lookup));
+  settle(20);
+  EXPECT_EQ(0, l.calls.load());
 }
-void * countRealloc(void * ctx, void * p, size_t size) {
-  Counting * c = static_cast<Counting *>(ctx);
-  if (!p) ++c->live;
-  return realloc(p, size);
+
+TEST_F(ResolverTest, ARefusedPostIsFreedByDestroyingTheResolver) {
+  Counting counts;
+  GCU_Allocator alloc = {&counts, countMalloc, countCalloc, countRealloc,
+    countFree};
+  AtExit release{[&] { releaseInto(counts); }};
+  ASSERT_NO_FATAL_FAILURE(scripted(8, 256, 64, &alloc, refusePost));
+  Look a, b;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(a, "both.test"));
+  ASSERT_EQ(GCU_RESOLVER_OK, start(b, "v4.test"));
+  ASSERT_TRUE(script.waitEntered(2));
+  ASSERT_TRUE(drained());
+  EXPECT_TRUE(gcu_resolver_lookup_is_pending(&a.lookup));
+  EXPECT_TRUE(gcu_resolver_lookup_is_pending(&b.lookup));
+  gcu_resolver_destroy(resolver);
+  resolver = nullptr;
+  EXPECT_FALSE(gcu_resolver_lookup_is_pending(&a.lookup));
+  EXPECT_FALSE(gcu_resolver_lookup_is_pending(&b.lookup));
+  // Threads end on their own; the last reference frees the rest.
+  auto end = steady_clock::now() + seconds(8);
+  while (counts.live.load() != 0 && steady_clock::now() < end) {
+    this_thread::sleep_for(milliseconds(2));
+  }
+  EXPECT_EQ(0, counts.live.load());
 }
-void countFree(void * ctx, void * p) {
-  Counting * c = static_cast<Counting *>(ctx);
-  if (p) --c->live;
-  free(p);
+
+TEST_F(ResolverTest, ALoopDestroyedWithAnAnswerPostedDropsAndFreesIt) {
+  // Not supported use (a loop is to outlive its lookups), but the one case
+  // the library can make safe: the answer is in the loop's queue, the
+  // destroy cancels the post, and the delivery frees it without a callback.
+  Counting counts;
+  GCU_Allocator alloc = {&counts, countMalloc, countCalloc, countRealloc,
+    countFree};
+  AtExit release{[&] { releaseInto(counts); }};
+  ASSERT_NO_FATAL_FAILURE(scripted(8, 256, 64, &alloc));
+  long before = counts.live.load();
+  Look l;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(l, "both.test"));
+  ASSERT_TRUE(script.waitEntered(1));
+  ASSERT_TRUE(drained());
+  EXPECT_EQ(before + 1, counts.live.load());
+  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_destroy(loop));
+  loop = nullptr;
+  EXPECT_EQ(0, l.calls.load());
+  EXPECT_EQ(before, counts.live.load());
 }
 
 TEST_F(ResolverTest, DestroyNeverWaitsDropsEveryAnswerAndTheThreadsFreeTheRest) {

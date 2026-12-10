@@ -107,10 +107,36 @@ thread finishing a system call long after. That is why the allocator must
 outlive the threads. The default allocator lasts for the process, so it
 always does.
 
-A loop must not be destroyed with lookups pending on it, the same rule as for
-its own operations. If one is, the answer has nowhere to go: the thread finds
-the post refused, or the loop cancels the queued post, and either way the
-answer is dropped and its memory freed without touching the loop again.
+**Answer or cancel every lookup started on a loop before destroying the
+loop.** This is the same rule as for the loop's own operations, and it is a
+rule, not a convenience: after `gcu_loop_destroy()` returns, a lookup still
+pending on that loop is undefined. Its thread may still be in the system's
+call and will post to the freed loop when it returns, and its record names a
+loop that no longer exists, so it may not be canceled or asked about. The one
+case the library makes safe is an answer already posted when the loop is
+destroyed: the loop cancels the post, and the delivery drops the answer and
+frees it without entering the callback. That is tested, and it does not make
+destroying a loop with lookups pending supported.
+
+### 5a. A refused post leaves the lookup pending
+
+`gcu_loop_post()` can refuse: the loop's wake can fail (the OS refused to
+signal the eventfd or the completion port), or the loop can be closing. The
+answer then cannot be delivered. Before the review this was handled by
+freeing the lookup's memory on the thread, while the caller's record still
+pointed at it, so a later cancel freed it again, and the lookup was neither
+answered nor reported as pending. Now the thread marks it dropped and leaves
+it where it is: the record still names it, `gcu_resolver_lookup_is_pending()`
+says so, the callback never comes, and cancel (or destroying the resolver),
+both on the loop's thread, frees it. The thread cannot free it itself,
+because only the loop's thread may change what the record points at. A
+caller that bounds its wait with a timer, as it would for a slow name
+server, recovers the same way it does from one.
+
+The seam for testing it is `GCU_Resolver_Config.post`, which replaces
+`gcu_loop_post()`; a test's version refuses. `make check-network-defects`
+restores the old free (`GCU_RESOLVER_PLANT_FREE_REFUSED`) and requires the
+test that counts the lookup's memory across a refused post to fail.
 
 ### 6. Answers are posted, never delivered from the thread
 

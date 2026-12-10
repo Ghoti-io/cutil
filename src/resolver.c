@@ -39,7 +39,9 @@
  * lookup is canceled, and the job points back at the record until then.
  * Cancel only marks the job and forgets it: a queued job is freed on the
  * spot, a running one by its thread when the call returns, a posted one by
- * the loop when the post is delivered.
+ * the loop when the post is delivered.  A job whose post the loop refused is
+ * `DROPPED`: nothing but its record holds it, so it stays pending until the
+ * record's owner cancels it (or destroys the resolver), which frees it.
  *
  * Every field below `mutex` is under it, as is every job's `state`,
  * `canceled`, `lookup` and list links.  The order is the resolver's mutex,
@@ -53,13 +55,15 @@
  *
  * ## Planted defects
  *
- * Two `GCU_RESOLVER_PLANT_*` macros each compile one deliberate defect, for
+ * The `GCU_RESOLVER_PLANT_*` macros each compile one deliberate defect, for
  * `make check-network-defects`.  No ordinary build defines one.
  *
  *   - `GCU_RESOLVER_PLANT_WRONG_THREAD`: the answer is delivered from the
  *     lookup's thread instead of being posted to the loop.
  *   - `GCU_RESOLVER_PLANT_CANCEL_WAITS`: canceling a lookup that is in the
  *     system's resolver waits for the call to return.
+ *   - `GCU_RESOLVER_PLANT_FREE_REFUSED`: a job whose post the loop refused
+ *     is freed while its record still points at it.
  */
 
 #include <stdlib.h>
@@ -115,6 +119,8 @@ typedef enum {
   GCU_RESOLVER_JOB_QUEUED = 1,
   GCU_RESOLVER_JOB_RUNNING,
   GCU_RESOLVER_JOB_POSTED,
+  GCU_RESOLVER_JOB_DROPPED,   ///< The loop refused the post: no thread and
+                              ///<   no loop holds it, the record still does.
 } GCU_Resolver_Job_State;
 
 typedef struct GCU_Resolver_Job GCU_Resolver_Job;
@@ -126,6 +132,7 @@ struct GCU_Resolver {
   size_t max_addresses;
   GCU_Resolver_Query query;
   void * query_data;
+  GCU_Resolver_Post post;
 
   GCU_MUTEX_T mutex;
   size_t references;          ///< The handle, each job, each thread.
@@ -134,7 +141,7 @@ struct GCU_Resolver {
   size_t queued;              ///< Jobs QUEUED.
   GCU_Resolver_Job * queue_head;
   GCU_Resolver_Job * queue_tail;
-  GCU_Resolver_Job * active;  ///< Every RUNNING or POSTED job.
+  GCU_Resolver_Job * active;  ///< Every RUNNING, POSTED or DROPPED job.
 };
 
 struct GCU_Resolver_Job {
@@ -169,6 +176,7 @@ void gcu_resolver_config_default(GCU_Resolver_Config * config) {
   config->max_addresses = 64;
   config->query = NULL;
   config->query_data = NULL;
+  config->post = NULL;
 }
 
 GCU_Resolver_Result gcu_resolver_create(
@@ -201,6 +209,7 @@ GCU_Resolver_Result gcu_resolver_create(
   resolver->max_addresses = config->max_addresses;
   resolver->query = config->query;
   resolver->query_data = config->query_data;
+  resolver->post = config->post ? config->post : gcu_loop_post;
   GCU_MUTEX_CREATE(resolver->mutex);
   resolver->references = 1;
   *out_resolver = resolver;
@@ -532,13 +541,24 @@ static void gcu_resolver_work(GCU_Resolver * resolver) {
 #else
     // Under the resolver's mutex, so that a cancel either came first (and
     // was seen above) or comes after the post (and is seen on delivery).
-    if (gcu_loop_post(job->loop, &job->post) != GCU_LOOP_OK) {
-      // The loop is being destroyed with the lookup pending, which the
-      // caller was to prevent; drop the answer rather than reach the loop.
+    if (resolver->post(job->loop, &job->post) != GCU_LOOP_OK) {
+#ifdef GCU_RESOLVER_PLANT_FREE_REFUSED
+      // The planted defect, as the code stood: free the job while the
+      // record still points at it.
       gcu_resolver_active_unlink(resolver, job);
       GCU_MUTEX_UNLOCK(resolver->mutex);
       gcu_resolver_job_free(job);
       continue;
+#else
+      // The loop refused (its wake failed, or it is closing).  The answer
+      // cannot be delivered, but the record still names the job, so the job
+      // stays, pending, until the record's owner cancels it or destroys the
+      // resolver; both run on the loop's thread, which is the only thread
+      // that may free what the record points at.
+      job->state = GCU_RESOLVER_JOB_DROPPED;
+      GCU_MUTEX_UNLOCK(resolver->mutex);
+      continue;
+#endif
     }
     GCU_MUTEX_UNLOCK(resolver->mutex);
 #endif
@@ -730,6 +750,13 @@ GCU_Resolver_Result gcu_resolver_lookup_cancel(GCU_Resolver_Lookup * lookup) {
     gcu_resolver_job_free(job);
     return GCU_RESOLVER_OK;
   }
+  if (job->state == GCU_RESOLVER_JOB_DROPPED) {
+    // Its post was refused: nothing else holds it.
+    gcu_resolver_active_unlink(resolver, job);
+    GCU_MUTEX_UNLOCK(resolver->mutex);
+    gcu_resolver_job_free(job);
+    return GCU_RESOLVER_OK;
+  }
   // RUNNING: its thread frees it when the call returns.  POSTED: the loop
   // delivers the post, which frees it.  Neither is waited for.
   GCU_MUTEX_UNLOCK(resolver->mutex);
@@ -750,18 +777,27 @@ void gcu_resolver_destroy(GCU_Resolver * resolver) {
   resolver->queue_head = resolver->queue_tail = NULL;
   resolver->queued = 0;
   // Running and posted ones are forgotten, and freed by their thread or by
-  // the loop, whenever that is.
-  for (GCU_Resolver_Job * job = resolver->active; job; job = job->next) {
+  // the loop, whenever that is.  Dropped ones (their post was refused) are
+  // held by nothing else, so they go now, with the queued ones.
+  GCU_Resolver_Job * job = resolver->active;
+  while (job) {
+    GCU_Resolver_Job * next = job->next;
     if (job->lookup) {
       job->lookup->priv_job = NULL;
       job->lookup = NULL;
     }
     job->canceled = true;
+    if (job->state == GCU_RESOLVER_JOB_DROPPED) {
+      gcu_resolver_active_unlink(resolver, job);
+      job->next = queued;
+      queued = job;
+    }
+    job = next;
   }
-  for (GCU_Resolver_Job * job = queued; job; job = job->next) {
-    if (job->lookup) {
-      job->lookup->priv_job = NULL;
-      job->lookup = NULL;
+  for (GCU_Resolver_Job * at = queued; at; at = at->next) {
+    if (at->lookup) {
+      at->lookup->priv_job = NULL;
+      at->lookup = NULL;
     }
   }
   GCU_MUTEX_UNLOCK(resolver->mutex);

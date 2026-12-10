@@ -759,6 +759,7 @@
 #define GCU_Resolver_Answer GHOTIIO_CUTIL(GCU_Resolver_Answer)
 #define GCU_Resolver_Callback GHOTIIO_CUTIL(GCU_Resolver_Callback)
 #define GCU_Resolver_Query GHOTIIO_CUTIL(GCU_Resolver_Query)
+#define GCU_Resolver_Post GHOTIIO_CUTIL(GCU_Resolver_Post)
 #define GCU_Resolver_Config GHOTIIO_CUTIL(GCU_Resolver_Config)
 #define GCU_Resolver_Lookup GHOTIIO_CUTIL(GCU_Resolver_Lookup)
 #define GCU_RESOLVER_OK GHOTIIO_CUTIL(GCU_RESOLVER_OK)

@@ -64,6 +64,20 @@
  * left to finish and free what is theirs.  The resolver's allocator must
  * therefore outlive those threads; the default allocator always does.
  *
+ * **Answer or cancel every lookup before destroying its loop.**  After
+ * gcu_loop_destroy() returns, a lookup still pending on that loop is
+ * undefined: its thread may post to the freed loop, and its record may not
+ * be canceled or asked about.  (An answer already posted when the loop is
+ * destroyed is dropped and freed by the destroy, without its callback; that
+ * is the one case the library can make safe, and it is not a license.)
+ *
+ * **An answer the loop refuses is dropped, and its lookup stays pending.**
+ * gcu_loop_post() fails only when the loop's wake fails (the OS refused) or
+ * the loop is being destroyed.  The callback will not come, but
+ * gcu_resolver_lookup_is_pending() still reports the lookup, and
+ * canceling it (or destroying the resolver) frees it.  A caller that bounds
+ * its wait with a timer, as it would for a slow name server, recovers.
+ *
  * ## Limits
  *
  * At most `max_running` lookups are in the system's resolver at once; more
@@ -204,6 +218,20 @@ typedef GCU_Resolver_Result (*GCU_Resolver_Query)(void * query_data,
   int * out_error);
 
 /**
+ * Delivers an answer to a loop in place of gcu_loop_post(): a test seam, for
+ * making a post fail.  It is called on a resolver thread while the
+ * resolver's lock is held, so it must not call the resolver.  It must behave
+ * as gcu_loop_post() does: on success the record is the loop's until its
+ * callback runs; on any other result the record is untouched and its
+ * callback is never entered.
+ *
+ * @param loop The loop the lookup was started on.
+ * @param op The record to post.
+ * @return ::GCU_LOOP_OK when posted; anything else refuses it.
+ */
+typedef GCU_Loop_Result (*GCU_Resolver_Post)(GCU_Loop * loop, GCU_Loop_Op * op);
+
+/**
  * How a resolver is built.  Initialize with gcu_resolver_config_default()
  * and change what differs.
  */
@@ -227,6 +255,9 @@ typedef struct GCU_Resolver_Config {
   GCU_Resolver_Query query;
   /// Passed to `query`.
   void * query_data;
+  /// Posts answers to their loops instead of gcu_loop_post(), or `NULL` for
+  /// it.  Default `NULL`.
+  GCU_Resolver_Post post;
 } GCU_Resolver_Config;
 
 /**
@@ -302,7 +333,8 @@ GCU_API void gcu_resolver_lookup_init(GCU_Resolver_Lookup * lookup,
  * The answer comes through the record's callback, on @p loop's thread, from
  * inside gcu_loop_run() or gcu_loop_run_once(); never from inside this
  * call, even for a numeric name.  Every lookup started on a loop must have
- * been answered or canceled before the loop is destroyed.
+ * been answered or canceled before the loop is destroyed (see the file
+ * comment).
  *
  * @param resolver The resolver.
  * @param loop The loop to answer on.  Called on its thread.
