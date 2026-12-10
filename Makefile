@@ -395,7 +395,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # coverage target does, because --coverage links the gcov runtime, whose
 # mangle_path check-symbols is right to reject in a shipping library and
 # wrong to reject in an instrumented one. Spelled as text's TEST_GATES is.
-TEST_GATES ?= check-symbols check-win32-parse check-win32-linkage check-clang check-rebuild check-stamps check-fiber-defects check-loop-defects check-network-defects check-base64-defects check-utf-defects check-sanitizer-build
+TEST_GATES ?= check-symbols check-win32-parse check-win32-linkage check-clang check-rebuild check-stamps check-fiber-defects check-loop-defects check-network-defects check-thread-defects check-base64-defects check-utf-defects check-sanitizer-build
 
 # Used by check-clang. Empty when clang is not installed, which that
 # target reports rather than failing over.
@@ -1700,23 +1700,23 @@ NETWORK_PLANTS := clock-backwards:clock:GCU_CLOCK_PLANT_BACKWARDS \
 	resolver-wrong-thread:resolver:GCU_RESOLVER_PLANT_WRONG_THREAD \
 	resolver-cancel-waits:resolver:GCU_RESOLVER_PLANT_CANCEL_WAITS
 
-define NETWORK_PLANT_RULE
-$(APP_DIR)/plant-net-$(1)/$(2).o: src/$(2).c $(FLAGS_STAMP) \
+define MODULE_PLANT_RULE
+$(APP_DIR)/plant-$(1)/$(2).o: src/$(2).c $(FLAGS_STAMP) \
 		| $(BUILD_DIR)/include/$(SUITE)/$(PROJECT)/float.h \
 		  $(BUILD_DIR)/include/$(SUITE)/$(PROJECT)/libver_gen.h
 	@printf "\n### Compiling $(2).c with $(3) planted ###\n"
 	@mkdir -p $$(@D)
 	$$(CC) $$(CFLAGS) -D$(3) $$(INCLUDE) -c $$< -o $$@ $$(OS_SPECIFIC_COMPILE_FLAGS)
 
-$(APP_DIR)/plant-net-$(1)/$(TARGET): $(APP_DIR)/plant-net-$(1)/$(2).o \
+$(APP_DIR)/plant-$(1)/$(TARGET): $(APP_DIR)/plant-$(1)/$(2).o \
 		$(filter-out $(OBJ_DIR)/$(2).o,$(LIBOBJECTS)) $(FLAGS_STAMP)
 	@printf "\n### Linking a library with $(3) planted ###\n"
 	@mkdir -p $$(@D)
-	$$(CC) $$(CFLAGS) $$(OS_SPECIFIC_LINK_FLAGS) -o $$@ $(APP_DIR)/plant-net-$(1)/$(2).o $(filter-out $(OBJ_DIR)/$(2).o,$(LIBOBJECTS)) $$(LDFLAGS) $$(OS_SPECIFIC_LIBRARY_NAME_FLAG)
-	@ln -f -s $(TARGET) $(APP_DIR)/plant-net-$(1)/$(SO_NAME)
-	@ln -f -s $(SO_NAME) $(APP_DIR)/plant-net-$(1)/$(BASE_NAME)
+	$$(CC) $$(CFLAGS) $$(OS_SPECIFIC_LINK_FLAGS) -o $$@ $(APP_DIR)/plant-$(1)/$(2).o $(filter-out $(OBJ_DIR)/$(2).o,$(LIBOBJECTS)) $$(LDFLAGS) $$(OS_SPECIFIC_LIBRARY_NAME_FLAG)
+	@ln -f -s $(TARGET) $(APP_DIR)/plant-$(1)/$(SO_NAME)
+	@ln -f -s $(SO_NAME) $(APP_DIR)/plant-$(1)/$(BASE_NAME)
 endef
-$(foreach p,$(NETWORK_PLANTS),$(eval $(call NETWORK_PLANT_RULE,$(word 1,$(subst :, ,$(p))),$(word 2,$(subst :, ,$(p))),$(word 3,$(subst :, ,$(p))))))
+$(foreach p,$(NETWORK_PLANTS),$(eval $(call MODULE_PLANT_RULE,net-$(word 1,$(subst :, ,$(p))),$(word 2,$(subst :, ,$(p))),$(word 3,$(subst :, ,$(p))))))
 
 NETWORK_PLANT_LIBS := $(foreach p,$(NETWORK_PLANTS),$(APP_DIR)/plant-net-$(word 1,$(subst :, ,$(p)))/$(TARGET))
 
@@ -1750,6 +1750,59 @@ else
 		'FAILED +\] ResolverTest\.CancelReturnsWhileTheLookupIsStillInTheSystemCall' \
 		LD_PRELOAD= GTEST_FILTER='ResolverTest.CancelReturnsWhileTheLookupIsStillInTheSystemCall'; \
 	printf "\033[0;32mEvery planted network defect was caught.\033[0m\n"
+endif
+
+# ---------------------------------------------------------------------------
+# The thread records, the same way:
+#
+#   keep-detached     a detached thread's record is never freed, as before
+#                     the fix:  the test that waits for a finished detached
+#                     thread to be forgotten must fail.
+#   set-in-assert     the record is inserted inside assert(), as before the
+#                     fix, in a build with NDEBUG, which compiles the insert
+#                     away:  the test that queries a detached thread must fail.
+#   ndebug (control)  thread.c built with NDEBUG and nothing planted:  every
+#                     thread test must pass, so an insert or any other work
+#                     hidden in an assert would show here.
+# ---------------------------------------------------------------------------
+
+THREAD_PLANTS := keep-detached:thread:GCU_THREAD_PLANT_KEEP_DETACHED \
+	set-in-assert:thread:GCU_THREAD_PLANT_SET_IN_ASSERT \
+	ndebug:thread:NDEBUG
+
+$(foreach p,$(THREAD_PLANTS),$(eval $(call MODULE_PLANT_RULE,thread-$(word 1,$(subst :, ,$(p))),$(word 2,$(subst :, ,$(p))),$(word 3,$(subst :, ,$(p))))))
+
+THREAD_PLANT_LIBS := $(foreach p,$(THREAD_PLANTS),$(APP_DIR)/plant-thread-$(word 1,$(subst :, ,$(p)))/$(TARGET))
+
+.PHONY: check-thread-defects
+check-thread-defects: ## Plant the thread-record defects, and run the thread tests against an NDEBUG build
+ifeq ($(OS_NAME), Linux)
+check-thread-defects: $(APP_DIR)/$(TARGET) $(APP_DIR)/test-thread$(EXE_EXTENSION) \
+		$(THREAD_PLANT_LIBS)
+endif
+check-thread-defects:
+	@printf "\n### Planting each thread-record defect; the tests must report it ###\n"
+ifneq ($(OS_NAME), Linux)
+	@printf "check-thread-defects: SKIPPED (Linux only); nothing was checked\n"
+else
+	@set -e; \
+	sh test/check-loop-defects.sh "keep-detached (record never freed)" \
+		$(APP_DIR)/test-thread "$(APP_DIR)" "$(APP_DIR)/plant-thread-keep-detached" \
+		'FAILED +\] Thread\.ADetachedThreadIsForgottenWhenItFinishes' \
+		LD_PRELOAD= GTEST_FILTER='Thread.ADetachedThreadIsForgottenWhenItFinishes'; \
+	sh test/check-loop-defects.sh "set-in-assert (insert compiled away)" \
+		$(APP_DIR)/test-thread "$(APP_DIR)" "$(APP_DIR)/plant-thread-set-in-assert" \
+		'FAILED +\] Thread\.DetachSucceedsAndIsReported' \
+		LD_PRELOAD= GTEST_FILTER='Thread.DetachSucceedsAndIsReported'; \
+	if LD_PRELOAD= LD_LIBRARY_PATH="$(APP_DIR)/plant-thread-ndebug" \
+			$(APP_DIR)/test-thread --gtest_brief=1 > "$(APP_DIR)/plant-thread-ndebug/run.log" 2>&1; then \
+		printf "  ndebug (control)                       passed\n"; \
+	else \
+		printf "\033[0;31mThe thread tests fail against thread.c built with NDEBUG:\033[0m\n"; \
+		tail -20 "$(APP_DIR)/plant-thread-ndebug/run.log"; \
+		exit 1; \
+	fi; \
+	printf "\033[0;32mEvery planted thread defect was caught.\033[0m\n"
 endif
 
 clean: ## Remove all contents of the build directories.

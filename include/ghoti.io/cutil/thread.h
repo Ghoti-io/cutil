@@ -106,12 +106,17 @@ typedef uint32_t GCU_Thread;
  * sets and clears the running flag, whis is also not otherwise possible to
  * determine.
  *
- * A TID may be reused after a thread has joined (since it is set by the OS).
+ * A TID may be reused once its thread has exited (the OS assigns it), so an
+ * id names the most recent thread to have it.  A thread that exited without
+ * being joined or detached is joined by the creation that reuses its id,
+ * since nothing could join it by id any longer; join or detach every thread.
  *
- * @param thread Pointer to a thread handle.
- * @param func Function to run in the thread.
+ * @param thread Pointer to a thread handle.  Written only on success.
+ * @param func Function to run in the thread.  It is not called if this
+ *   fails.
  * @param arg Argument to pass to the thread function.
- * @return 0 on success, -1 on failure.
+ * @return 0 on success, -1 on failure:  `thread` is NULL, the module is not
+ *   initialized, memory ran out, or the OS refused the thread.
  */
 GCU_API int gcu_thread_create(GCU_Thread * thread, GCU_THREAD_FUNC func, void * arg);
 
@@ -126,8 +131,13 @@ GCU_API int gcu_thread_join(GCU_Thread thread);
 /**
  * Detach a thread.
  *
+ * The thread's record is freed when the thread has finished (at once, if it
+ * already has).  From then on its id no longer names it:  the queries below
+ * return -1 for it, and the OS may give the id to a new thread.
+ *
  * @param thread Thread handle.
- * @return 0 on success, -1 on failure.
+ * @return 0 on success, -1 on failure:  no such thread, or it is already
+ *   joined or detached, or the OS refused.
  */
 GCU_API int gcu_thread_detach(GCU_Thread thread);
 

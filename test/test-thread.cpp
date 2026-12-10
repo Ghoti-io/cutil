@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <ghoti.io/cutil/memory.h>
 #include <ghoti.io/cutil/thread.h>
 
 #include <atomic>
@@ -181,8 +182,13 @@ TEST(Thread, NameFunctions) {
 }
 
 TEST(Thread, DetachSucceedsAndIsReported) {
+  // Held running, so that its record is still there to ask:  a detached
+  // thread that has finished is forgotten (see the tests below).
+  thread_status status;
+  status.is_running = false;
+  status.run = true;
   GCU_Thread thread;
-  ASSERT_EQ(0, gcu_thread_create(&thread, doNothing, NULL));
+  ASSERT_EQ(0, gcu_thread_create(&thread, loop, &status));
 
   bool flag = true;
   ASSERT_EQ(0, gcu_thread_is_detached(thread, &flag));
@@ -200,6 +206,114 @@ TEST(Thread, DetachSucceedsAndIsReported) {
   // A detached thread can be neither joined nor detached again.
   EXPECT_EQ(-1, gcu_thread_join(thread));
   EXPECT_NE(0, gcu_thread_detach(thread));
+  status.run = false;
+}
+
+// Wait, up to five seconds, until @p thread's id no longer names a record.
+static bool forgotten(GCU_Thread thread) {
+  bool flag = false;
+  for (int i = 0; i < 5000; ++i) {
+    if (gcu_thread_is_detached(thread, &flag) != 0) {
+      return true;
+    }
+    gcu_thread_sleep(1);
+  }
+  return false;
+}
+
+TEST(Thread, ADetachedThreadIsForgottenWhenItFinishes) {
+  // Detached first, finished after:  the thread frees its own record (through
+  // the next call that holds the table's lock).  The record used to stay for
+  // the life of the process, and once the OS gave the id to a new thread,
+  // gcu_thread_create() refused that thread while it was already running.
+  thread_status status;
+  status.is_running = false;
+  status.run = true;
+  GCU_Thread thread;
+  ASSERT_EQ(0, gcu_thread_create(&thread, loop, &status));
+  ASSERT_EQ(0, gcu_thread_detach(thread));
+  bool flag = false;
+  ASSERT_EQ(0, gcu_thread_is_detached(thread, &flag));
+  EXPECT_TRUE(flag);
+  status.run = false;
+  while (status.is_running) {
+    gcu_thread_yield();
+  }
+  // The record is freed by the next create (or the module's destructor).
+  bool gone = false;
+  for (int i = 0; i < 5000 && !gone; ++i) {
+    GCU_Thread other;
+    ASSERT_EQ(0, gcu_thread_create(&other, doNothing, NULL));
+    ASSERT_EQ(0, gcu_thread_join(other));
+    gone = gcu_thread_is_detached(thread, &flag) != 0 || other == thread;
+    if (!gone) {
+      gcu_thread_sleep(1);
+    }
+  }
+  EXPECT_TRUE(gone) << "a detached thread's record outlived the thread";
+}
+
+TEST(Thread, AThreadDetachedAfterItFinishedIsForgottenAtOnce) {
+  GCU_Thread thread;
+  ASSERT_EQ(0, gcu_thread_create(&thread, doNothing, NULL));
+  bool running = true;
+  for (int i = 0; i < 5000 && running; ++i) {
+    ASSERT_EQ(0, gcu_thread_is_running(thread, &running));
+    if (running) {
+      gcu_thread_sleep(1);
+    }
+  }
+  ASSERT_FALSE(running);
+  ASSERT_EQ(0, gcu_thread_detach(thread));
+  EXPECT_TRUE(forgotten(thread));
+}
+
+TEST(Thread, CreatingAndDetachingHundredsOfThreadsLeavesNoRecords) {
+  // Both orders, interleaved:  some threads finish before they are detached,
+  // some after.  Every record is freed, so the net count of the library's
+  // allocations returns to (about) where it started; the table's own growth
+  // is the "about".  Keeping the records would leave one per thread.
+  const int kThreads = 400;
+  // One round first, so the table has grown to its working size.
+  for (int i = 0; i < 8; ++i) {
+    GCU_Thread thread;
+    ASSERT_EQ(0, gcu_thread_create(&thread, doNothing, NULL));
+    ASSERT_EQ(0, gcu_thread_detach(thread));
+  }
+  size_t before = gcu_get_alloc_count() - gcu_get_free_count();
+  std::atomic<int> finished{0};
+  struct Counted {
+    static GCU_THREAD_FUNC_RETURN_T GCU_THREAD_FUNC_CALLING_CONVENTION run(GCU_THREAD_FUNC_ARG_T arg) {
+      ((std::atomic<int> *)arg)->fetch_add(1);
+      return GCU_THREAD_FUNC_RETURN_T{};
+    }
+  };
+  for (int i = 0; i < kThreads; ++i) {
+    GCU_Thread thread;
+    ASSERT_EQ(0, gcu_thread_create(&thread, Counted::run, &finished));
+    if (i % 2) {
+      gcu_thread_yield();
+    }
+    ASSERT_EQ(0, gcu_thread_detach(thread)) << i;
+  }
+  while (finished.load() < kThreads) {
+    gcu_thread_sleep(1);
+  }
+  // The last of them may still be on their way out; each create drains what
+  // has finished.
+  size_t after = 0;
+  for (int i = 0; i < 2000; ++i) {
+    GCU_Thread thread;
+    ASSERT_EQ(0, gcu_thread_create(&thread, doNothing, NULL));
+    ASSERT_EQ(0, gcu_thread_join(thread));
+    after = gcu_get_alloc_count() - gcu_get_free_count();
+    if (after < before + kThreads / 10) {
+      break;
+    }
+    gcu_thread_sleep(1);
+  }
+  EXPECT_LT(after, before + kThreads / 10)
+    << "records left behind: " << (after - before);
 }
 
 TEST(Thread, DoubleJoinIsRefused) {

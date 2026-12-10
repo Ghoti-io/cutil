@@ -22,12 +22,21 @@
  * @file
  *
  * This file implements cross-platform thread functions.
+ *
+ * Two `GCU_THREAD_PLANT_*` macros each compile one deliberate defect, for
+ * `make check-thread-defects`; no ordinary build defines one.
+ * `GCU_THREAD_PLANT_KEEP_DETACHED` never frees a detached thread's record,
+ * and `GCU_THREAD_PLANT_SET_IN_ASSERT` inserts a new record inside assert()
+ * in a build with NDEBUG.
  */
 
 #define _POSIX_C_SOURCE 199506L
 #define _GNU_SOURCE
 
+#ifdef GCU_THREAD_PLANT_SET_IN_ASSERT
+#define NDEBUG
 #include <assert.h>
+#endif
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,6 +79,12 @@ typedef struct {
   GCU_Thread_Internal * thread; // The thread record.
   GCU_Semaphore started;        // Posted once the new thread has recorded its
                                 //   id.  See gcu_thread_create().
+  GCU_Semaphore proceed;        // Posted once the record is in the hash (or
+                                //   could not be put there).  Lives as long
+                                //   as the record.
+  bool abandon;                 // Set before `proceed` is posted when the
+                                //   record could not be stored:  the thread
+                                //   returns without calling `func`.
 } GCU_Thread_Wrapper_Arg;
 
 
@@ -93,7 +108,86 @@ typedef struct GCU_Thread_Internal {
   bool joined;                           // Whether the thread has been joined.
   bool detached;                         // Whether the thread has been
                                          //   detached.
+  // Which of the two events that end a detached thread's record have
+  // happened:  GCU_THREAD_FINISHED, set by the thread as its function
+  // returns, and GCU_THREAD_DETACHED, set by gcu_thread_detach() once the OS
+  // has accepted the detach.  Whichever of the two sets its bit second sees
+  // the other's and frees the record (see gcu_thread_record_finish()).
+  atomic_uint ends;
+  bool has_proceed;                      // Whether wrapper_arg.proceed exists
+                                         //   (not for the main thread).
+  bool orphaned;                         // Set in a forked child for a thread
+                                         //   that does not exist there.
+  struct GCU_Thread_Internal * graveyard_next; // See gcu_thread_graveyard.
 } GCU_Thread_Internal;
+
+#define GCU_THREAD_FINISHED 1u
+#define GCU_THREAD_DETACHED 2u
+
+
+//
+// Records of detached threads that finished after they were detached.
+//
+// Such a thread is the last to touch its record, so the record has to be
+// freed after the thread is done with it, by someone else.  The thread cannot
+// take the hash mutex to remove it itself: the module's destructor holds that
+// mutex while it joins, and a thread blocked on it at exit would then touch a
+// destroyed mutex and a freed table.  So the finishing thread pushes the
+// record here, lock-free, and the next caller that holds the mutex anyway
+// (gcu_thread_create(), the destructor) removes and frees it.  Until then the
+// record stays findable by id, which is harmless:  its thread has finished,
+// and the OS cannot give the id to a new thread until it has exited.
+//
+// The defect this replaces:  a detached thread's record was never freed, so
+// a process that detached threads leaked one record per thread, and once the
+// OS reused a detached thread's id, gcu_thread_create() refused the new
+// thread (an assert in a debug build) while it was already running.
+//
+static _Atomic(GCU_Thread_Internal *) gcu_thread_graveyard = NULL;
+
+static void gcu_thread_graveyard_push(GCU_Thread_Internal * record) {
+  GCU_Thread_Internal * head = atomic_load(&gcu_thread_graveyard);
+  do {
+    record->graveyard_next = head;
+  } while (!atomic_compare_exchange_weak(&gcu_thread_graveyard, &head, record));
+}
+
+
+//
+// Free a record.  Its thread has finished with it.
+//
+static void gcu_thread_record_free(GCU_Thread_Internal * record) {
+  if (record->has_proceed) {
+    gcu_semaphore_destroy(&record->wrapper_arg.proceed);
+  }
+  gcu_free(record);
+}
+
+
+//
+// Remove @p record from the hash if the hash still maps its id to it, and
+// free it.  The hash mutex is held.
+//
+static void gcu_thread_record_forget(GCU_Thread_Internal * record) {
+  GCU_Hash64_Value hash_value = gcu_hash64_get(gcu_thread_hash, record->id);
+  if (hash_value.exists && hash_value.value.p == record) {
+    gcu_hash64_remove(gcu_thread_hash, record->id);
+  }
+  gcu_thread_record_free(record);
+}
+
+
+//
+// Free every record in the graveyard.  The hash mutex is held.
+//
+static void gcu_thread_graveyard_drain(void) {
+  GCU_Thread_Internal * record = atomic_exchange(&gcu_thread_graveyard, NULL);
+  while (record) {
+    GCU_Thread_Internal * next = record->graveyard_next;
+    gcu_thread_record_forget(record);
+    record = next;
+  }
+}
 
 
 //
@@ -144,13 +238,36 @@ static GCU_THREAD_FUNC_RETURN_T GCU_THREAD_FUNC_CALLING_CONVENTION gcu_thread_wr
 
   // Release the creating thread.  Both writes above are sequenced before this
   // signal and the creator's wait is sequenced after it, so the creator sees
-  // them without a race.  Nothing below this line may touch wrapper_arg: the
-  // creator destroys the semaphore as soon as it wakes.
+  // them without a race.  Nothing below this line may touch `started`: the
+  // creator destroys it as soon as it wakes.
   gcu_semaphore_signal(&wrapper_arg->started);
 
-  thread->return_value = func(arg);
+  // Wait until the creator has stored the record.  If it could not, the
+  // creator joins this thread and frees the record, and `func` never runs.
+  gcu_semaphore_wait(&wrapper_arg->proceed);
+  if (wrapper_arg->abandon) {
+    thread->running = false;
+    return 0;
+  }
+
+  GCU_THREAD_FUNC_RETURN_T result = func(arg);
+#ifdef GCU_THREAD_PLANT_KEEP_DETACHED
+  // The planted defect: a detached thread's record is never freed.
+  thread->return_value = result;
   thread->running = false;
-  return thread->return_value;
+  return result;
+#else
+  thread->return_value = result;
+  thread->running = false;
+
+  // Nothing below may touch the record unless this thread is the one that
+  // must free it:  once FINISHED is visible, a detach may free it at once.
+  unsigned int before = atomic_fetch_or(&thread->ends, GCU_THREAD_FINISHED);
+  if (before & GCU_THREAD_DETACHED) {
+    gcu_thread_graveyard_push(thread);
+  }
+  return result;
+#endif
 }
 
 
@@ -289,6 +406,9 @@ static void gcu_thread_hash_cleanup(GCU_Hash64 * hash) {
   // Lock the hash table.
   GCU_MUTEX_LOCK(hash->mutex);
 
+  // Detached threads that have finished.
+  gcu_thread_graveyard_drain();
+
   // Iterate over the hash table, and join any threads that have not been
   // detached or joined.
   GCU_Hash64_Iterator iter = gcu_hash64_iterator_get(hash);
@@ -296,6 +416,17 @@ static void gcu_thread_hash_cleanup(GCU_Hash64 * hash) {
   while (iter.exists) {
     GCU_Thread_Internal * thread = iter.value.p;
     uint32_t thread_id = thread->id;
+
+    // A detached thread still running owns its record, and touches it as it
+    // finishes; it is left, not freed.  (One that finished is in the
+    // graveyard, drained above, or is about to be pushed there.)  A forked
+    // child's records for threads that do not exist there are freed.
+    if (thread && thread->detached && !thread->orphaned) {
+      iter.value.p = NULL;
+      gcu_hash64_remove(hash, thread_id);
+      iter = gcu_hash64_iterator_next(iter);
+      continue;
+    }
 
     if (thread) {
       if (!thread->detached && !thread->joined) {
@@ -308,7 +439,7 @@ static void gcu_thread_hash_cleanup(GCU_Hash64 * hash) {
           thread->joined = true;
         }
       }
-      gcu_free(thread);
+      gcu_thread_record_free(thread);
       iter.value.p = NULL;
     }
 
@@ -348,6 +479,7 @@ static void gcu_thread_atfork_child(void) {
     GCU_Thread_Internal * thread = iter.value.p;
     if (thread && !gcu_thread_handle_is_current(thread->handle)) {
       thread->detached = true;
+      thread->orphaned = true;
       thread->running = false;
     }
     iter = gcu_hash64_iterator_next(iter);
@@ -428,37 +560,56 @@ GCU_CLEANUP_FUNCTION(gcu_thread_destructor) {
 
 int gcu_thread_create(GCU_Thread * thread, GCU_THREAD_FUNC func, void * arg) {
   // Verify that the thread hash table has been initialized.
-  if (gcu_thread_hash == NULL) {
+  if (gcu_thread_hash == NULL || !thread) {
     return -1;
   }
 
   GCU_MUTEX_LOCK(gcu_thread_hash->mutex);
 
+  // Detached threads that have finished since the last call.  Before the
+  // record goes in, so that a finished thread whose id the OS has already
+  // given to the new one is out of the way.
+  gcu_thread_graveyard_drain();
+
   // Allocate a new thread record.
   GCU_Thread_Internal * thread_internal = gcu_calloc(sizeof(GCU_Thread_Internal), 1);
+  if (!thread_internal) {
+    GCU_MUTEX_UNLOCK(gcu_thread_hash->mutex);
+    return -1;
+  }
   *thread_internal = (GCU_Thread_Internal) {
     .wrapper_arg = (GCU_Thread_Wrapper_Arg) {
       .func = func,
       .arg = arg,
-      .thread = thread_internal
+      .thread = thread_internal,
+      .abandon = false,
     },
     .handle = 0,
     .return_value = 0,
     .running = false,
     .joined = false,
     .detached = false,
+    .ends = 0,
+    .has_proceed = false,
+    .orphaned = false,
+    .graveyard_next = NULL,
     .id = 0
   };
 
-  // The handshake that hands the new thread's id back to this one.
+  // The two handshakes:  the new thread hands its id back on `started`, and
+  // waits on `proceed` until its record is stored.
   if (gcu_semaphore_create(&thread_internal->wrapper_arg.started, 0) != 0) {
     gcu_free(thread_internal);
     GCU_MUTEX_UNLOCK(gcu_thread_hash->mutex);
     return -1;
   }
-
-  // TODO: Verify that the hash table can be grown.
-  // The following code assumes that the hash table can be grown.
+  if (gcu_semaphore_create(&thread_internal->wrapper_arg.proceed, 0) != 0) {
+    gcu_semaphore_destroy(&thread_internal->wrapper_arg.started);
+    gcu_free(thread_internal);
+    GCU_MUTEX_UNLOCK(gcu_thread_hash->mutex);
+    return -1;
+  }
+  thread_internal->has_proceed = true;
 
   // Create the thread.
   int failed;
@@ -471,11 +622,10 @@ int gcu_thread_create(GCU_Thread * thread, GCU_THREAD_FUNC func, void * arg) {
   failed = pthread_create(&thread_internal->handle, NULL, gcu_thread_wrapper, &thread_internal->wrapper_arg);
 #endif
 
-  // If the thread creation failed, remove the thread record from the hash and
-  // return.
+  // If the thread creation failed, nothing was started.
   if (failed) {
     gcu_semaphore_destroy(&thread_internal->wrapper_arg.started);
-    gcu_free(thread_internal);
+    gcu_thread_record_free(thread_internal);
     GCU_MUTEX_UNLOCK(gcu_thread_hash->mutex);
     return -1;
   }
@@ -491,34 +641,53 @@ int gcu_thread_create(GCU_Thread * thread, GCU_THREAD_FUNC func, void * arg) {
   // it.  A semaphore gives the ordering the spin only assumed.
   gcu_semaphore_wait(&thread_internal->wrapper_arg.started);
   gcu_semaphore_destroy(&thread_internal->wrapper_arg.started);
-  *thread = thread_internal->id;
+  GCU_Thread id = thread_internal->id;
 
-  // We now have the thread id, but it is possible that the thread ID has
-  // already been set in the hash table.  If this is the case, then we need to
-  // reclaim the record for the current thread.
-  GCU_Hash64_Value hash_value = gcu_hash64_get(gcu_thread_hash, *thread);
-  if (hash_value.exists) {
-    GCU_Thread_Internal * old_thread_internal = hash_value.value.p;
+  // The id may already name a record:  the OS gives a thread's id to a new
+  // thread once the old one has exited.  What that record was decides what
+  // becomes of it, after the new one is stored.
+  GCU_Hash64_Value hash_value = gcu_hash64_get(gcu_thread_hash, id);
+  GCU_Thread_Internal * previous = hash_value.exists ? hash_value.value.p : NULL;
 
-    // Verify that the record can be overwritten.
-    // The record can be overwritten if the thread has been joined.
-    // If the thread is running, then something went wrong, and we must abort.
-    if (!old_thread_internal->joined) {
-      // Note: This should never happen.  If it does, then that means that the
-      // OS has reused a thread ID before the old thread has been joined.
-      assert(false);
-      gcu_free(thread_internal);
-      GCU_MUTEX_UNLOCK(gcu_thread_hash->mutex);
-      return -1;
-    }
-
-    // Release the memory from the old record.
-    gcu_free(old_thread_internal);
+  // Store the new record.  This was `assert(gcu_hash64_set(...))`, which
+  // under NDEBUG compiled the insert away along with the check.  If it fails
+  // (the table could not grow), the thread has not called `func` yet:  it is
+  // told not to, joined, and the creation reported as failed.
+#ifdef GCU_THREAD_PLANT_SET_IN_ASSERT
+  // The planted defect, as the code stood:  the insert inside assert(), in a
+  // build with NDEBUG.
+  assert(gcu_hash64_set(gcu_thread_hash, id, GCU_TYPE64_P(thread_internal)));
+  if (false) {
+#else
+  if (!gcu_hash64_set(gcu_thread_hash, id, GCU_TYPE64_P(thread_internal))) {
+#endif
+    thread_internal->wrapper_arg.abandon = true;
+    gcu_semaphore_signal(&thread_internal->wrapper_arg.proceed);
+    gcu_thread_join_handle(thread_internal->handle);
+    gcu_thread_record_free(thread_internal);
+    GCU_MUTEX_UNLOCK(gcu_thread_hash->mutex);
+    return -1;
   }
 
-  // Add the thread record to the hash.
-  assert(gcu_hash64_set(gcu_thread_hash, *thread, GCU_TYPE64_P(thread_internal)));
+  if (previous) {
+    if (previous->detached) {
+      // Its thread, or the detach, frees it (see gcu_thread_graveyard); it
+      // is only no longer findable by id.  Not freed here, so not twice.
+    }
+    else if (previous->joined) {
+      gcu_thread_record_free(previous);
+    }
+    else {
+      // A thread that finished and was never joined or detached: its id was
+      // reused, so it has exited, and the join returns at once.  It reaps
+      // the thread, which nothing could do by id any more.
+      gcu_thread_join_handle(previous->handle);
+      gcu_thread_record_free(previous);
+    }
+  }
 
+  gcu_semaphore_signal(&thread_internal->wrapper_arg.proceed);
+  *thread = id;
   GCU_MUTEX_UNLOCK(gcu_thread_hash->mutex);
   return 0;
 }
@@ -583,9 +752,22 @@ int gcu_thread_detach(GCU_Thread thread) {
 
   if (failed) {
     gcu_thread_unclaim(thread, true, claimed);
+    return failed;
   }
 
-  return failed;
+#ifndef GCU_THREAD_PLANT_KEEP_DETACHED
+  // If the thread has already finished, this is the last use of its record;
+  // otherwise the thread frees it as it finishes.  The record is alive here:
+  // only this call, or its thread after seeing DETACHED, can free it.
+  GCU_MUTEX_LOCK(gcu_thread_hash->mutex);
+  unsigned int before = atomic_fetch_or(&claimed->ends, GCU_THREAD_DETACHED);
+  if (before & GCU_THREAD_FINISHED) {
+    gcu_thread_record_forget(claimed);
+  }
+  GCU_MUTEX_UNLOCK(gcu_thread_hash->mutex);
+#endif
+
+  return 0;
 }
 
 
