@@ -299,14 +299,52 @@ static void gcu_resolver_queue_unlink(
 // The system's resolver.
 //
 
+/** Whether two addresses are the same address (the port aside). */
+static bool gcu_resolver_same_address(
+  const GCU_Socket_Address * a, const GCU_Socket_Address * b) {
+  if (a->family != b->family || a->scope_id != b->scope_id) {
+    return false;
+  }
+  size_t length = a->family == GCU_SOCKET_IPV4 ? 4 : 16;
+  return memcmp(a->bytes, b->bytes, length) == 0;
+}
+
+/** Whether @p address is among the first @p count of @p list. */
+static bool gcu_resolver_listed(const GCU_Socket_Address * list, size_t count,
+  const GCU_Socket_Address * address) {
+  for (size_t i = 0; i < count; ++i) {
+    if (gcu_resolver_same_address(&list[i], address)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 #ifdef _WIN32
+GCU_Resolver_Result gcu_resolver_result_from_system(int error) {
+  switch (error) {
+    case 0:
+      return GCU_RESOLVER_OK;
+    case WSAHOST_NOT_FOUND:
+    case WSANO_DATA:
+      return GCU_RESOLVER_NOT_FOUND;
+    case WSATRY_AGAIN:
+      return GCU_RESOLVER_TRY_AGAIN;
+    case WSA_NOT_ENOUGH_MEMORY:
+      return GCU_RESOLVER_ERR_OOM;
+    default:
+      return GCU_RESOLVER_ERR_OS;
+  }
+}
+
 /* TODO(windows): never run on Windows, or under wine.  Compiled against the
  * MinGW-w64 headers by the cross build; its tests have only run on Linux. */
 static GCU_Resolver_Result gcu_resolver_system(void * query_data,
   const char * name, GCU_Socket_Family family, GCU_Socket_Type type,
   GCU_Socket_Address * addresses, size_t capacity, size_t * out_count,
-  int * out_error) {
+  int * out_error, int * out_os_error) {
   (void)query_data;
+  (void)out_os_error;
   gcu_socket_startup_();
   // The name is printable ASCII (checked at the start), so widening each
   // byte is the whole conversion.
@@ -323,24 +361,15 @@ static GCU_Resolver_Result gcu_resolver_system(void * query_data,
   int status = GetAddrInfoW(wide, NULL, &hints, &list);
   if (status != 0) {
     *out_error = status;
-    switch (status) {
-      case WSAHOST_NOT_FOUND:
-      case WSANO_DATA:
-        return GCU_RESOLVER_NOT_FOUND;
-      case WSATRY_AGAIN:
-        return GCU_RESOLVER_TRY_AGAIN;
-      case WSA_NOT_ENOUGH_MEMORY:
-        return GCU_RESOLVER_ERR_OOM;
-      default:
-        return GCU_RESOLVER_ERR_OS;
-    }
+    return gcu_resolver_result_from_system(status);
   }
   size_t count = 0;
   GCU_Resolver_Result result = GCU_RESOLVER_OK;
   for (ADDRINFOW * at = list; at; at = at->ai_next) {
     GCU_Socket_Address address;
     if (!at->ai_addr || !gcu_socket_address_from_native_(
-          at->ai_addr, (int)at->ai_addrlen, &address)) {
+          at->ai_addr, (int)at->ai_addrlen, &address)
+        || gcu_resolver_listed(addresses, count, &address)) {
       continue;
     }
     if (count == capacity) {
@@ -354,10 +383,31 @@ static GCU_Resolver_Result gcu_resolver_system(void * query_data,
   return result;
 }
 #else
+GCU_Resolver_Result gcu_resolver_result_from_system(int error) {
+  switch (error) {
+    case 0:
+      return GCU_RESOLVER_OK;
+    case EAI_NONAME:
+#ifdef EAI_NODATA
+    case EAI_NODATA:
+#endif
+#ifdef EAI_ADDRFAMILY
+    case EAI_ADDRFAMILY:
+#endif
+      return GCU_RESOLVER_NOT_FOUND;
+    case EAI_AGAIN:
+      return GCU_RESOLVER_TRY_AGAIN;
+    case EAI_MEMORY:
+      return GCU_RESOLVER_ERR_OOM;
+    default:
+      return GCU_RESOLVER_ERR_OS;
+  }
+}
+
 static GCU_Resolver_Result gcu_resolver_system(void * query_data,
   const char * name, GCU_Socket_Family family, GCU_Socket_Type type,
   GCU_Socket_Address * addresses, size_t capacity, size_t * out_count,
-  int * out_error) {
+  int * out_error, int * out_os_error) {
   (void)query_data;
   struct addrinfo hints;
   memset(&hints, 0, sizeof(hints));
@@ -367,30 +417,23 @@ static GCU_Resolver_Result gcu_resolver_system(void * query_data,
   errno = 0;
   int status = getaddrinfo(name, NULL, &hints, &list);
   if (status != 0) {
-    *out_error = status;
-    switch (status) {
-      case EAI_NONAME:
-#ifdef EAI_NODATA
-      case EAI_NODATA:
-#endif
-#ifdef EAI_ADDRFAMILY
-      case EAI_ADDRFAMILY:
-#endif
-        return GCU_RESOLVER_NOT_FOUND;
-      case EAI_AGAIN:
-        return GCU_RESOLVER_TRY_AGAIN;
-      case EAI_MEMORY:
-        return GCU_RESOLVER_ERR_OOM;
-      default:
-        return GCU_RESOLVER_ERR_OS;
+    // Read before anything else can set errno.
+    if (status == EAI_SYSTEM) {
+      *out_os_error = errno;
     }
+    *out_error = status;
+    return gcu_resolver_result_from_system(status);
   }
+  // A name can be listed more than once (glibc answers "localhost" over IPv4
+  // with 127.0.0.1 twice when the hosts file names it on two lines); each
+  // address is kept once, so the limit counts distinct addresses.
   size_t count = 0;
   GCU_Resolver_Result result = GCU_RESOLVER_OK;
   for (struct addrinfo * at = list; at; at = at->ai_next) {
     GCU_Socket_Address address;
     if (!at->ai_addr || !gcu_socket_address_from_native_(
-          at->ai_addr, (int)at->ai_addrlen, &address)) {
+          at->ai_addr, (int)at->ai_addrlen, &address)
+        || gcu_resolver_listed(addresses, count, &address)) {
       continue;
     }
     if (count == capacity) {
@@ -415,17 +458,10 @@ static void gcu_resolver_answer(GCU_Resolver_Job * job) {
     resolver->query ? resolver->query : gcu_resolver_system;
   size_t count = 0;
   int error = 0;
+  int os_error = 0;
   GCU_Resolver_Result status = query(resolver->query_data, job->name,
     job->family, job->type, job->addresses, resolver->max_addresses, &count,
-    &error);
-  int os_error = 0;
-#ifndef _WIN32
-  // Read before anything else can set errno.
-  if (!resolver->query && status == GCU_RESOLVER_ERR_OS
-      && error == EAI_SYSTEM) {
-    os_error = errno;
-  }
-#endif
+    &error, &os_error);
   switch (status) {
     case GCU_RESOLVER_OK:
     case GCU_RESOLVER_NOT_FOUND:
@@ -439,19 +475,23 @@ static void gcu_resolver_answer(GCU_Resolver_Job * job) {
       break;
   }
   if (count > resolver->max_addresses) {
+    // A query that claims more than it had room for: refused, not read.
     count = 0;
     status = GCU_RESOLVER_ERR_LIMIT;
   }
-  // Only the family asked for, each with the port asked for.
+  // Only the family asked for, each address once, each with the port asked
+  // for, in the order given.
   size_t kept = 0;
   if (status == GCU_RESOLVER_OK) {
     for (size_t i = 0; i < count; ++i) {
-      if (job->addresses[i].family == job->family) {
-        job->addresses[kept] = job->addresses[i];
-        job->addresses[kept].size = sizeof(GCU_Socket_Address);
-        job->addresses[kept].port = job->port;
-        ++kept;
+      GCU_Socket_Address address = job->addresses[i];
+      if (address.family != job->family
+          || gcu_resolver_listed(job->addresses, kept, &address)) {
+        continue;
       }
+      address.size = sizeof(GCU_Socket_Address);
+      address.port = job->port;
+      job->addresses[kept++] = address;
     }
     if (kept == 0) {
       status = GCU_RESOLVER_NOT_FOUND;

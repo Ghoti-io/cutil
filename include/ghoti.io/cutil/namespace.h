@@ -754,6 +754,7 @@
 #define gcu_resolver_count_running GHOTIIO_CUTIL(gcu_resolver_count_running)
 #define gcu_resolver_count_queued GHOTIIO_CUTIL(gcu_resolver_count_queued)
 #define gcu_resolver_result_string GHOTIIO_CUTIL(gcu_resolver_result_string)
+#define gcu_resolver_result_from_system GHOTIIO_CUTIL(gcu_resolver_result_from_system)
 #define GCU_Resolver GHOTIIO_CUTIL(GCU_Resolver)
 #define GCU_Resolver_Result GHOTIIO_CUTIL(GCU_Resolver_Result)
 #define GCU_Resolver_Answer GHOTIIO_CUTIL(GCU_Resolver_Answer)

@@ -201,6 +201,27 @@ names (a test fixture, a sandbox with no network), and it is how the tests
 control the moment a lookup is "in the system's call", which is the state that
 cancel and teardown have to be shown not to wait on.
 
+A hook reports the failure codes behind an answer (`error`, and `os_error`
+for what `EAI_SYSTEM` means), as the system arm does. The mapping from the
+system's codes to results is published as `gcu_resolver_result_from_system()`
+for a hook that calls `getaddrinfo` its own way: `EAI_NONAME`, `EAI_NODATA`
+and `EAI_ADDRFAMILY` are not found, `EAI_AGAIN` is try again, `EAI_MEMORY` is
+out of memory, everything else (`EAI_SYSTEM`, `EAI_FAIL`) is the system
+refusing, with Winsock's equivalents on Windows. Being public is also what
+lets the mapping be tested code by code: no name server can be made to
+return each code on demand.
+
+### 9. Each address once
+
+The system's resolver can list one address more than once: glibc answers
+"localhost" over IPv4 with 127.0.0.1 twice when the hosts file names
+localhost on two lines (one for IPv4, one for IPv6), and the duplicates are
+separate `addrinfo` entries. A dialer would try the same address twice. The
+system arm skips an address already collected, so `max_addresses` counts
+distinct addresses, and the answer path drops repeats from a query hook too,
+keeping the first and the order. Two addresses are the same when their
+family, scope and bytes are; the port is the lookup's.
+
 ## Tests
 
 `test/test-resolver.cpp` covers each of the decisions above: delivery on the

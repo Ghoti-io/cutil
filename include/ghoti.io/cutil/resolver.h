@@ -174,7 +174,8 @@ typedef struct GCU_Resolver_Answer {
                                 ///<   failed (`getaddrinfo`'s `EAI_` value,
                                 ///<   or the Winsock error), else 0.
   int os_error;                 ///< With `EAI_SYSTEM`, the `errno` behind
-                                ///<   it; else 0.
+                                ///<   it (or what a query hook reported);
+                                ///<   else 0.
   const char * name;            ///< The name asked for.
   GCU_Socket_Family family;     ///< The family asked for.
   GCU_Socket_Type type;         ///< The socket type asked for.
@@ -213,6 +214,7 @@ typedef void (*GCU_Resolver_Callback)(GCU_Resolver_Lookup * lookup,
  * @param capacity How many fit: `max_addresses`.
  * @param out_count Receives how many were written.
  * @param out_error Receives a code for the answer's `error`, or 0.
+ * @param out_os_error Receives a code for the answer's `os_error`, or 0.
  * @return ::GCU_RESOLVER_OK, ::GCU_RESOLVER_NOT_FOUND,
  *   ::GCU_RESOLVER_TRY_AGAIN, ::GCU_RESOLVER_ERR_LIMIT when more than
  *   @p capacity would have been written, ::GCU_RESOLVER_ERR_OOM or
@@ -222,7 +224,7 @@ typedef void (*GCU_Resolver_Callback)(GCU_Resolver_Lookup * lookup,
 typedef GCU_Resolver_Result (*GCU_Resolver_Query)(void * query_data,
   const char * name, GCU_Socket_Family family, GCU_Socket_Type type,
   GCU_Socket_Address * addresses, size_t capacity, size_t * out_count,
-  int * out_error);
+  int * out_error, int * out_os_error);
 
 /**
  * Delivers an answer to a loop in place of gcu_loop_post(): a test seam, for
@@ -351,8 +353,10 @@ GCU_API void gcu_resolver_lookup_init(GCU_Resolver_Lookup * lookup,
  *   comment for what a name may be.
  * @param port The port each address in the answer carries.
  * @param family ::GCU_SOCKET_IPV4 or ::GCU_SOCKET_IPV6.
- * @param type The socket type the addresses are for: the system's resolver
- *   answers per type, so a stream lookup has one entry per address.
+ * @param type The socket type the addresses are for, passed to the system's
+ *   resolver as the hint.  Each address appears once in the answer, however
+ *   many times the system listed it (glibc lists 127.0.0.1 twice for
+ *   "localhost" when the hosts file names it on two lines).
  * @return ::GCU_RESOLVER_OK when started (the callback will come, unless
  *   the lookup is canceled); ::GCU_RESOLVER_ERR_INVALID for NULL, an
  *   uninitialized record, one with no callback, an empty or too long name,
@@ -421,6 +425,24 @@ GCU_API size_t gcu_resolver_count_queued(const GCU_Resolver * resolver);
  * @return A string with static storage.
  */
 GCU_API const char * gcu_resolver_result_string(GCU_Resolver_Result result);
+
+/**
+ * The result for a failure code from the system's resolver: what the
+ * resolver itself answers with, published for a ::GCU_Resolver_Query that
+ * calls the system's resolver in its own way.
+ *
+ * On POSIX, @p error is `getaddrinfo`'s return: `EAI_NONAME`, `EAI_NODATA`
+ * and `EAI_ADDRFAMILY` (where defined) are ::GCU_RESOLVER_NOT_FOUND,
+ * `EAI_AGAIN` is ::GCU_RESOLVER_TRY_AGAIN, `EAI_MEMORY` is
+ * ::GCU_RESOLVER_ERR_OOM.  On Windows it is `GetAddrInfoW`'s:
+ * `WSAHOST_NOT_FOUND` and `WSANO_DATA` are not found, `WSATRY_AGAIN` is try
+ * again, `WSA_NOT_ENOUGH_MEMORY` is out of memory.  0 is ::GCU_RESOLVER_OK
+ * and anything else (`EAI_SYSTEM`, `EAI_FAIL`...) is ::GCU_RESOLVER_ERR_OS.
+ *
+ * @param error The code.
+ * @return The result.
+ */
+GCU_API GCU_Resolver_Result gcu_resolver_result_from_system(int error);
 
 #ifdef __cplusplus
 }

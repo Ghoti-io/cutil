@@ -23,6 +23,13 @@
 #include <ghoti.io/cutil/resolver.h>
 #include <ghoti.io/cutil/socket.h>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <netdb.h>
+#endif
+
 #include "hang-guard.h"
 
 #include <atomic>
@@ -57,6 +64,9 @@ namespace {
  *   both.test   two IPv4 and one IPv6 address, whatever was asked
  *   v4.test     one IPv4 address; nothing for IPv6
  *   two.test    exactly two IPv4 addresses
+ *   dup.test    192.0.2.1 twice, then 192.0.2.2: duplicates to drop
+ *   over.test   claims one address more than it had room for
+ *   system.test ERR_OS with EAI_SYSTEM-style codes: error 11, os_error 2
  *   many.test   three addresses: a limit below that is ERR_LIMIT
  *   again.test  TRY_AGAIN
  *   odd.test    a result the contract does not allow
@@ -97,7 +107,7 @@ struct Script {
 
   static GCU_Resolver_Result query(void * data, const char * name,
       GCU_Socket_Family family, GCU_Socket_Type, GCU_Socket_Address * out,
-      size_t capacity, size_t * count, int * error) {
+      size_t capacity, size_t * count, int * error, int * os_error) {
     Script * self = static_cast<Script *>(data);
 #ifndef _WIN32
     sigset_t mask;
@@ -138,6 +148,21 @@ struct Script {
         found.push_back(a);
       }
     }
+    else if (n == "dup.test") {
+      for (const char * text : {"192.0.2.1", "192.0.2.1", "192.0.2.2"}) {
+        gcu_socket_address_parse(&a, text, 0);
+        found.push_back(a);
+      }
+    }
+    else if (n == "over.test") {
+      *count = capacity + 1;
+      return GCU_RESOLVER_OK;
+    }
+    else if (n == "system.test") {
+      *error = 11;
+      *os_error = 2;
+      return GCU_RESOLVER_ERR_OS;
+    }
     else if (n == "many.test") {
       for (const char * text : {"203.0.113.1", "203.0.113.2", "203.0.113.3"}) {
         gcu_socket_address_parse(&a, text, 0);
@@ -174,6 +199,7 @@ struct Look {
   thread::id tid;
   GCU_Resolver_Result status = GCU_RESOLVER_RESULT_COUNT;
   int error = -1;
+  int osError = -1;
   string name;
   GCU_Socket_Family family = (GCU_Socket_Family)0;
   GCU_Socket_Type type = (GCU_Socket_Type)0;
@@ -191,6 +217,7 @@ struct Look {
     self->tid = this_thread::get_id();
     self->status = a->status;
     self->error = a->error;
+    self->osError = a->os_error;
     self->name = a->name ? a->name : "";
     self->family = a->family;
     self->type = a->type;
@@ -447,6 +474,36 @@ TEST_F(ResolverTest, FailuresArriveAsAnswersWithNoAddresses) {
     EXPECT_TRUE(l->addresses.empty());
     EXPECT_TRUE(l->addressesNull);
   }
+}
+
+TEST_F(ResolverTest, EachAddressAppearsOnceInOrder) {
+  ASSERT_NO_FATAL_FAILURE(scripted());
+  Look l;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(l, "dup.test", GCU_SOCKET_IPV4, 80));
+  ASSERT_TRUE(pump([&] { return l.calls.load() > 0; }));
+  ASSERT_EQ(GCU_RESOLVER_OK, l.status);
+  ASSERT_EQ(2u, l.addresses.size());
+  EXPECT_EQ("192.0.2.1:80", text(l.addresses[0]));
+  EXPECT_EQ("192.0.2.2:80", text(l.addresses[1]));
+}
+
+TEST_F(ResolverTest, AQueryThatClaimsMoreThanItHadRoomForIsALimit) {
+  ASSERT_NO_FATAL_FAILURE(scripted(8, 256, 4));
+  Look l;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(l, "over.test"));
+  ASSERT_TRUE(pump([&] { return l.calls.load() > 0; }));
+  EXPECT_EQ(GCU_RESOLVER_ERR_LIMIT, l.status);
+  EXPECT_TRUE(l.addresses.empty());
+}
+
+TEST_F(ResolverTest, AQuerysSystemErrorAndErrnoReachTheAnswer) {
+  ASSERT_NO_FATAL_FAILURE(scripted());
+  Look l;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(l, "system.test"));
+  ASSERT_TRUE(pump([&] { return l.calls.load() > 0; }));
+  EXPECT_EQ(GCU_RESOLVER_ERR_OS, l.status);
+  EXPECT_EQ(11, l.error);
+  EXPECT_EQ(2, l.osError);
 }
 
 TEST_F(ResolverTest, MoreAddressesThanTheLimitIsALimitNotAShorterList) {
@@ -966,8 +1023,45 @@ TEST_F(ResolverTest, EveryResultHasADistinctName) {
 }
 
 //
-// The system's resolver, with numbers only: no name server is needed.
+// The system's resolver: its error codes, numbers, and the hosts file.  No
+// name server is needed for any of these.
 //
+
+TEST(ResolverMapping, EachSystemCodeMapsToItsResult) {
+  EXPECT_EQ(GCU_RESOLVER_OK, gcu_resolver_result_from_system(0));
+#ifdef _WIN32
+  EXPECT_EQ(GCU_RESOLVER_NOT_FOUND, gcu_resolver_result_from_system(WSAHOST_NOT_FOUND));
+  EXPECT_EQ(GCU_RESOLVER_NOT_FOUND, gcu_resolver_result_from_system(WSANO_DATA));
+  EXPECT_EQ(GCU_RESOLVER_TRY_AGAIN, gcu_resolver_result_from_system(WSATRY_AGAIN));
+  EXPECT_EQ(GCU_RESOLVER_ERR_OOM, gcu_resolver_result_from_system(WSA_NOT_ENOUGH_MEMORY));
+  EXPECT_EQ(GCU_RESOLVER_ERR_OS, gcu_resolver_result_from_system(WSANO_RECOVERY));
+#else
+  EXPECT_EQ(GCU_RESOLVER_NOT_FOUND, gcu_resolver_result_from_system(EAI_NONAME));
+#ifdef EAI_NODATA
+  EXPECT_EQ(GCU_RESOLVER_NOT_FOUND, gcu_resolver_result_from_system(EAI_NODATA));
+#endif
+#ifdef EAI_ADDRFAMILY
+  EXPECT_EQ(GCU_RESOLVER_NOT_FOUND, gcu_resolver_result_from_system(EAI_ADDRFAMILY));
+#endif
+  EXPECT_EQ(GCU_RESOLVER_TRY_AGAIN, gcu_resolver_result_from_system(EAI_AGAIN));
+  EXPECT_EQ(GCU_RESOLVER_ERR_OOM, gcu_resolver_result_from_system(EAI_MEMORY));
+  EXPECT_EQ(GCU_RESOLVER_ERR_OS, gcu_resolver_result_from_system(EAI_SYSTEM));
+  EXPECT_EQ(GCU_RESOLVER_ERR_OS, gcu_resolver_result_from_system(EAI_FAIL));
+  EXPECT_EQ(GCU_RESOLVER_ERR_OS, gcu_resolver_result_from_system(EAI_FAMILY));
+#endif
+}
+
+TEST_F(ResolverTest, LocalhostComesFromTheHostsFileOnceOverIPv4) {
+  // glibc lists 127.0.0.1 twice for "localhost" when the hosts file names it
+  // on two lines; the answer has it once.
+  ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_create(&resolver, nullptr));
+  Look l;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(l, "localhost", GCU_SOCKET_IPV4, 8080));
+  ASSERT_TRUE(pump([&] { return l.calls.load() > 0; }));
+  ASSERT_EQ(GCU_RESOLVER_OK, l.status) << l.error;
+  ASSERT_EQ(1u, l.addresses.size());
+  EXPECT_EQ("127.0.0.1:8080", text(l.addresses[0]));
+}
 
 TEST_F(ResolverTest, TheSystemResolverAnswersNumericAddressesForTheirFamily) {
   ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_create(&resolver, nullptr));
