@@ -69,6 +69,25 @@ to the cap. It takes lookups from the queue until the queue is empty and then
 ends, so an idle resolver holds no threads, and destroying one has no thread
 to stop.
 
+### 2a. The threads block every signal
+
+A thread starts with its creator's signal mask, so a resolver thread started
+from a loop thread would take any signal the loop thread could, and the
+kernel delivers a process-directed signal to any thread that does not block
+it. A SIGINT or SIGTERM meant for the application could then land on a
+thread blocked in `getaddrinfo`, which runs no application code, and a
+handler that expects to run on the main thread or interrupt its `epoll_wait`
+would run in the wrong place. So the creating thread blocks every signal
+around `pthread_create`, the new thread inherits that mask, and the creator's
+mask is restored before the start returns. A test records the mask on the
+resolver's thread (SIGINT blocked) and on the starting thread after the start
+(unchanged). Windows has no signal masks.
+
+The resolver's lock is checked when it is created: `pthread_mutex_init()` may
+fail (`EAGAIN`, `ENOMEM`), and the create then returns `ERR_OS` with nothing
+allocated. No test reaches that path. Nothing in the library can make a
+default mutex fail to initialize, and the family has no seam for it.
+
 ### 3. The cap counts what is in the system's call
 
 `max_running` bounds the threads in the system's resolver at once, and a

@@ -59,6 +59,11 @@
  * the cap on concurrent lookups until it finishes, because it is still a
  * thread blocked in the system's resolver, and that is what the cap is for.
  *
+ * On POSIX the resolver's threads block every signal, so a signal the
+ * application handles is delivered to one of its own threads, never to one
+ * blocked in the system's resolver.  The starting thread's mask is restored
+ * before gcu_resolver_lookup_start() returns.
+ *
  * **Destroying the resolver never waits either.**  Every lookup still
  * pending is canceled as above, and the threads still in a system call are
  * left to finish and free what is theirs.  The resolver's allocator must
@@ -297,7 +302,8 @@ GCU_API void gcu_resolver_config_default(GCU_Resolver_Config * config);
  *   Destroy it with gcu_resolver_destroy().
  * @param config The configuration, or `NULL` for the defaults.
  * @return ::GCU_RESOLVER_OK; ::GCU_RESOLVER_ERR_INVALID for NULL or a zero
- *   `max_running` or `max_addresses`; ::GCU_RESOLVER_ERR_OOM; or
+ *   `max_running` or `max_addresses`; ::GCU_RESOLVER_ERR_OOM;
+ *   ::GCU_RESOLVER_ERR_OS when the resolver's lock cannot be initialized; or
  *   ::GCU_RESOLVER_ERR_UNSUPPORTED where the build has no loop
  *   (::GCU_LOOP_SUPPORTED is 0), since there is nothing to answer on.
  */

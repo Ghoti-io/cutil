@@ -89,6 +89,7 @@
 #include <errno.h>
 #include <netdb.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #endif
@@ -212,7 +213,13 @@ GCU_Resolver_Result gcu_resolver_create(
   resolver->query = config->query;
   resolver->query_data = config->query_data;
   resolver->post = config->post ? config->post : gcu_loop_post;
-  GCU_MUTEX_CREATE(resolver->mutex);
+  // pthread_mutex_init() can fail (EAGAIN, ENOMEM); a resolver without its
+  // lock would be no resolver.  No test reaches this:  nothing in the
+  // library can make a default mutex fail to initialize.
+  if (GCU_MUTEX_CREATE(resolver->mutex) != 0) {
+    gcu_allocator_free(allocator, resolver);
+    return GCU_RESOLVER_ERR_OS;
+  }
   resolver->references = 1;
   *out_resolver = resolver;
   return GCU_RESOLVER_OK;
@@ -598,11 +605,24 @@ static bool gcu_resolver_thread_start(GCU_Resolver * resolver) {
   if (pthread_attr_init(&attributes) != 0) {
     return false;
   }
+  // A new thread inherits its creator's signal mask.  The resolver's threads
+  // run library code only, so every signal is blocked in them: a signal the
+  // application handles (SIGINT, SIGTERM, SIGCHLD...) is then delivered to
+  // one of its own threads, never to a thread blocked in getaddrinfo that
+  // knows nothing about it.  The creator's mask is restored at once.
+  sigset_t all;
+  sigset_t saved;
+  sigfillset(&all);
+  if (pthread_sigmask(SIG_SETMASK, &all, &saved) != 0) {
+    pthread_attr_destroy(&attributes);
+    return false;
+  }
   pthread_t thread;
   bool started =
     pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED) == 0
     && pthread_create(&thread, &attributes, gcu_resolver_thread, resolver)
        == 0;
+  pthread_sigmask(SIG_SETMASK, &saved, NULL);
   pthread_attr_destroy(&attributes);
   return started;
 #endif

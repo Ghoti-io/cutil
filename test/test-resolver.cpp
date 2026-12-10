@@ -40,6 +40,7 @@
 
 #ifndef _WIN32
 #include <pthread.h>
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -73,6 +74,9 @@ struct Script {
   int active = 0;
   int most_active = 0;
   set<thread::id> threads;
+  // Whether SIGINT was blocked on the thread of the last call: 1, 0, or -1
+  // before any call (and always on Windows, which has no signal masks).
+  atomic<int> sigint_blocked{-1};
 
   void open() {
     lock_guard<mutex> held(lock);
@@ -95,6 +99,12 @@ struct Script {
       GCU_Socket_Family family, GCU_Socket_Type, GCU_Socket_Address * out,
       size_t capacity, size_t * count, int * error) {
     Script * self = static_cast<Script *>(data);
+#ifndef _WIN32
+    sigset_t mask;
+    if (pthread_sigmask(SIG_BLOCK, nullptr, &mask) == 0) {
+      self->sigint_blocked = sigismember(&mask, SIGINT) == 1 ? 1 : 0;
+    }
+#endif
     {
       unique_lock<mutex> held(self->lock);
       self->threads.insert(this_thread::get_id());
@@ -367,6 +377,29 @@ TEST_F(ResolverTest, AnswersArriveOnTheLoopThreadAndNeverInsideStart) {
   EXPECT_EQ(1, l.calls.load());
   EXPECT_FALSE(gcu_resolver_lookup_is_pending(&l.lookup));
 }
+
+#ifndef _WIN32
+TEST_F(ResolverTest, TheResolverThreadsBlockSignalsAndTheStarterKeepsItsMask) {
+  // A signal the application handles must reach one of its threads, not a
+  // resolver thread blocked in getaddrinfo.
+  sigset_t unblock;
+  sigemptyset(&unblock);
+  sigaddset(&unblock, SIGINT);
+  sigset_t saved;
+  ASSERT_EQ(0, pthread_sigmask(SIG_UNBLOCK, &unblock, &saved));
+  ASSERT_NO_FATAL_FAILURE(scripted());
+  Look l;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(l, "both.test"));
+  sigset_t after;
+  ASSERT_EQ(0, pthread_sigmask(SIG_BLOCK, nullptr, &after));
+  EXPECT_EQ(0, sigismember(&after, SIGINT))
+    << "starting a lookup left SIGINT blocked on the starting thread";
+  ASSERT_TRUE(pump([&] { return l.calls.load() > 0; }));
+  EXPECT_EQ(1, script.sigint_blocked.load())
+    << "a resolver thread can take SIGINT";
+  pthread_sigmask(SIG_SETMASK, &saved, nullptr);
+}
+#endif
 
 TEST_F(ResolverTest, AnAnswerHoldsOnlyTheFamilyAskedForEachWithThePort) {
   ASSERT_NO_FATAL_FAILURE(scripted());
