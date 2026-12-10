@@ -86,7 +86,11 @@ values in a `GCU_TypeN_Union`. `string.h` is MurmurHash3 over a byte range,
 which is what the hash tables expect as a key hash.
 
 **Threads.** `thread.h`, `mutex.h`, `rwlock.h`, `semaphore.h`, `cond.h`,
-`barrier.h`, `once.h`, `tls.h` and `atomic.h` are the primitives. `pool.h`
+`barrier.h`, `once.h`, `tls.h` and `atomic.h` are the primitives. `atomic.h`
+also has lock-free 8, 16, 32 and 64-bit operations on any aligned address,
+with relaxed, acquire and release orderings beside the sequentially
+consistent ones, and waiting on an address with notify (a futex on Linux,
+`WaitOnAddress` on Windows, a table of condition variables elsewhere). `pool.h`
 is a fixed set of worker threads. `sequencer.h` is a reorder buffer: work
 finishes in any order and comes back out in the order it was submitted. The
 pool decides when work runs; the sequencer decides the order results are

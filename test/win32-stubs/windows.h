@@ -47,6 +47,19 @@ typedef int BOOL;
 
 DWORD GetLastError(void);
 
+// atomic_wait.c: WaitOnAddress and friends (synchapi.h, Windows 8 and later).
+typedef void VOID;
+typedef unsigned long long ULONGLONG;
+#ifndef GCU_STUB_SIZE_T
+#define GCU_STUB_SIZE_T
+typedef __SIZE_TYPE__ SIZE_T;
+#endif
+BOOL WaitOnAddress(volatile VOID * Address, void * CompareAddress,
+    SIZE_T AddressSize, DWORD dwMilliseconds);
+void WakeByAddressSingle(void * Address);
+void WakeByAddressAll(void * Address);
+ULONGLONG GetTickCount64(void);
+
 typedef struct _GCU_STUB_CONDITION_VARIABLE { void * Ptr; } CONDITION_VARIABLE;
 
 void InitializeConditionVariable(CONDITION_VARIABLE * ConditionVariable);

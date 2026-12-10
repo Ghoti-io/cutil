@@ -177,6 +177,90 @@ void gcu_atomic_flag_clear(GCU_Atomic_Flag * flag) {
   InterlockedExchange((volatile LONG *)&flag->value, 0);
 }
 
+
+//-----------------------------------------------------------------------------
+// Fixed-width atomics on an address (MSVC)
+//-----------------------------------------------------------------------------
+
+// The Interlocked operations are lock-free on every target MSVC builds cutil
+// for; anything else is refused here rather than built with a lock nobody
+// asked for.
+#if !defined(_M_IX86) && !defined(_M_X64) && !defined(_M_ARM64)
+#error "cutil's atomics are lock-free only on x86, x64 and ARM64 under MSVC"
+#endif
+
+// Interlocked has no plain load or store with an ordering; a stronger
+// ordering is always a correct one. A sequentially consistent or acquire load
+// is a compare-exchange that never changes the value, and a release store an
+// exchange. A relaxed access of up to 32 bits is __iso_volatile_*, which
+// never tears an aligned element; at 64 bits it is a compare-exchange, since
+// x86 reads a 64-bit volatile in two halves.
+#define GCU_MSVC_WIDTH(W, T, SUF, LOADV, STOREV) \
+  uint##W##_t gcu_atomic_load_u##W(const uint##W##_t * address) { \
+    return (uint##W##_t)_InterlockedCompareExchange##SUF((volatile T *)(size_t)address, 0, 0); \
+  } \
+  void gcu_atomic_store_u##W(uint##W##_t * address, uint##W##_t value) { \
+    (void)_InterlockedExchange##SUF((volatile T *)address, (T)value); \
+  } \
+  uint##W##_t gcu_atomic_exchange_u##W(uint##W##_t * address, uint##W##_t value) { \
+    return (uint##W##_t)_InterlockedExchange##SUF((volatile T *)address, (T)value); \
+  } \
+  uint##W##_t gcu_atomic_fetch_add_u##W(uint##W##_t * address, uint##W##_t operand) { \
+    return (uint##W##_t)_InterlockedExchangeAdd##SUF((volatile T *)address, (T)operand); \
+  } \
+  uint##W##_t gcu_atomic_fetch_sub_u##W(uint##W##_t * address, uint##W##_t operand) { \
+    return (uint##W##_t)_InterlockedExchangeAdd##SUF((volatile T *)address, \
+        (T)(uint##W##_t)(0u - operand)); \
+  } \
+  uint##W##_t gcu_atomic_fetch_and_u##W(uint##W##_t * address, uint##W##_t operand) { \
+    return (uint##W##_t)_InterlockedAnd##SUF((volatile T *)address, (T)operand); \
+  } \
+  uint##W##_t gcu_atomic_fetch_or_u##W(uint##W##_t * address, uint##W##_t operand) { \
+    return (uint##W##_t)_InterlockedOr##SUF((volatile T *)address, (T)operand); \
+  } \
+  uint##W##_t gcu_atomic_fetch_xor_u##W(uint##W##_t * address, uint##W##_t operand) { \
+    return (uint##W##_t)_InterlockedXor##SUF((volatile T *)address, (T)operand); \
+  } \
+  bool gcu_atomic_compare_exchange_u##W(uint##W##_t * address, \
+      uint##W##_t * expected, uint##W##_t desired) { \
+    uint##W##_t found = (uint##W##_t)_InterlockedCompareExchange##SUF( \
+        (volatile T *)address, (T)desired, (T)*expected); \
+    if (found == *expected) { \
+      return true; \
+    } \
+    *expected = found; \
+    return false; \
+  } \
+  uint##W##_t gcu_atomic_load_relaxed_u##W(const uint##W##_t * address) { \
+    return (uint##W##_t)LOADV; \
+  } \
+  void gcu_atomic_store_relaxed_u##W(uint##W##_t * address, uint##W##_t value) { \
+    STOREV; \
+  } \
+  uint##W##_t gcu_atomic_load_acquire_u##W(const uint##W##_t * address) { \
+    return gcu_atomic_load_u##W(address); \
+  } \
+  void gcu_atomic_store_release_u##W(uint##W##_t * address, uint##W##_t value) { \
+    gcu_atomic_store_u##W(address, value); \
+  }
+
+GCU_MSVC_WIDTH(8, char, 8,
+    __iso_volatile_load8((const volatile __int8 *)address),
+    __iso_volatile_store8((volatile __int8 *)address, (__int8)value))
+GCU_MSVC_WIDTH(16, short, 16,
+    __iso_volatile_load16((const volatile __int16 *)address),
+    __iso_volatile_store16((volatile __int16 *)address, (__int16)value))
+GCU_MSVC_WIDTH(32, long, ,
+    __iso_volatile_load32((const volatile __int32 *)address),
+    __iso_volatile_store32((volatile __int32 *)address, (__int32)value))
+GCU_MSVC_WIDTH(64, __int64, 64,
+    gcu_atomic_load_u64(address),
+    (void)gcu_atomic_exchange_u64(address, value))
+
+bool gcu_atomic_is_lock_free(size_t width) {
+  return width == 1 || width == 2 || width == 4 || width == 8;
+}
+
 #else
 
 // __atomic_* rather than <stdatomic.h>: these operate on ordinary objects, so
@@ -290,6 +374,77 @@ bool gcu_atomic_flag_load(const GCU_Atomic_Flag * flag) {
 
 void gcu_atomic_flag_clear(GCU_Atomic_Flag * flag) {
   __atomic_store_n(&flag->value, 0, GCU_SEQ);
+}
+
+
+//-----------------------------------------------------------------------------
+// Fixed-width atomics on an address
+//-----------------------------------------------------------------------------
+
+// The build fails here, not at a consumer's first contended access, if a
+// width would need a lock on this target (AD-7: memory shared with a guest is
+// reached only through lock-free operations).
+// The compiler states it in macros (2: always lock-free), which an #if can
+// read; __atomic_always_lock_free() is not a constant expression to ISO C.
+#if !defined(__GCC_ATOMIC_CHAR_LOCK_FREE) || __GCC_ATOMIC_CHAR_LOCK_FREE != 2 || \
+    !defined(__GCC_ATOMIC_SHORT_LOCK_FREE) || __GCC_ATOMIC_SHORT_LOCK_FREE != 2 || \
+    !defined(__GCC_ATOMIC_INT_LOCK_FREE) || __GCC_ATOMIC_INT_LOCK_FREE != 2 || \
+    !defined(__GCC_ATOMIC_LLONG_LOCK_FREE) || __GCC_ATOMIC_LLONG_LOCK_FREE != 2
+#error "cutil needs 1, 2, 4 and 8-byte atomics that are always lock-free"
+#endif
+_Static_assert(sizeof(char) == 1 && sizeof(short) == 2 && sizeof(int) == 4 &&
+    sizeof(long long) == 8, "the lock-free macros name these widths");
+
+#define GCU_FIXED_WIDTH(W) \
+  uint##W##_t gcu_atomic_load_u##W(const uint##W##_t * address) { \
+    return __atomic_load_n(GCU_UNCONST(uint##W##_t, address), GCU_SEQ); \
+  } \
+  void gcu_atomic_store_u##W(uint##W##_t * address, uint##W##_t value) { \
+    __atomic_store_n(address, value, GCU_SEQ); \
+  } \
+  uint##W##_t gcu_atomic_exchange_u##W(uint##W##_t * address, uint##W##_t value) { \
+    return __atomic_exchange_n(address, value, GCU_SEQ); \
+  } \
+  uint##W##_t gcu_atomic_fetch_add_u##W(uint##W##_t * address, uint##W##_t operand) { \
+    return __atomic_fetch_add(address, operand, GCU_SEQ); \
+  } \
+  uint##W##_t gcu_atomic_fetch_sub_u##W(uint##W##_t * address, uint##W##_t operand) { \
+    return __atomic_fetch_sub(address, operand, GCU_SEQ); \
+  } \
+  uint##W##_t gcu_atomic_fetch_and_u##W(uint##W##_t * address, uint##W##_t operand) { \
+    return __atomic_fetch_and(address, operand, GCU_SEQ); \
+  } \
+  uint##W##_t gcu_atomic_fetch_or_u##W(uint##W##_t * address, uint##W##_t operand) { \
+    return __atomic_fetch_or(address, operand, GCU_SEQ); \
+  } \
+  uint##W##_t gcu_atomic_fetch_xor_u##W(uint##W##_t * address, uint##W##_t operand) { \
+    return __atomic_fetch_xor(address, operand, GCU_SEQ); \
+  } \
+  bool gcu_atomic_compare_exchange_u##W(uint##W##_t * address, \
+      uint##W##_t * expected, uint##W##_t desired) { \
+    return __atomic_compare_exchange_n(address, expected, desired, false, \
+        GCU_SEQ, GCU_SEQ); \
+  } \
+  uint##W##_t gcu_atomic_load_relaxed_u##W(const uint##W##_t * address) { \
+    return __atomic_load_n(GCU_UNCONST(uint##W##_t, address), __ATOMIC_RELAXED); \
+  } \
+  void gcu_atomic_store_relaxed_u##W(uint##W##_t * address, uint##W##_t value) { \
+    __atomic_store_n(address, value, __ATOMIC_RELAXED); \
+  } \
+  uint##W##_t gcu_atomic_load_acquire_u##W(const uint##W##_t * address) { \
+    return __atomic_load_n(GCU_UNCONST(uint##W##_t, address), __ATOMIC_ACQUIRE); \
+  } \
+  void gcu_atomic_store_release_u##W(uint##W##_t * address, uint##W##_t value) { \
+    __atomic_store_n(address, value, __ATOMIC_RELEASE); \
+  }
+
+GCU_FIXED_WIDTH(8)
+GCU_FIXED_WIDTH(16)
+GCU_FIXED_WIDTH(32)
+GCU_FIXED_WIDTH(64)
+
+bool gcu_atomic_is_lock_free(size_t width) {
+  return width == 1 || width == 2 || width == 4 || width == 8;
 }
 
 #endif

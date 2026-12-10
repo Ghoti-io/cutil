@@ -283,9 +283,10 @@ ifeq ($(OS_NAME), Windows)
 # path.c asks GetUserProfileDirectoryW (userenv) for the home directory when
 # USERPROFILE is not set, and temporary names come from BCryptGenRandom
 # (bcrypt).  socket.c and loop.c are Winsock (ws2_32), and loop.c's AcceptEx
-# lives in mswsock.
+# lives in mswsock. atomic_wait.c's WaitOnAddress and WakeByAddress* are in
+# synchronization (Windows 8 and later).
 # Placed after the OS block because OS_NAME is not known before it.
-LDFLAGS += -luserenv -lbcrypt -lws2_32 -lmswsock
+LDFLAGS += -luserenv -lbcrypt -lws2_32 -lmswsock -lsynchronization
 endif
 
 # ---------------------------------------------------------------------------
@@ -353,6 +354,7 @@ LIBOBJECTS := \
   $(OBJ_DIR)/allocator.o \
 	$(OBJ_DIR)/array.o \
 	$(OBJ_DIR)/atomic.o \
+	$(OBJ_DIR)/atomic_wait.o \
 	$(OBJ_DIR)/barrier.o \
 	$(OBJ_DIR)/base64.o \
 	$(OBJ_DIR)/cond.o \
@@ -400,7 +402,7 @@ CLANG := $(shell command -v clang 2>/dev/null)
 # Sources whose #ifdef _WIN32 bodies are parse-checked. Add a file here in
 # the same commit that gives it a Windows branch, or the branch ships
 # untokenised.
-WIN32_PARSE_SOURCES := src/cond.c src/once.c src/rwlock.c src/error.c src/tls.c src/env.c src/library.c src/filelock.c src/mmap.c src/subprocess.c src/fiber.c src/socket.c src/loop.c src/pool.c src/managed-pool.c
+WIN32_PARSE_SOURCES := src/atomic_wait.c src/cond.c src/once.c src/rwlock.c src/error.c src/tls.c src/env.c src/library.c src/filelock.c src/mmap.c src/subprocess.c src/fiber.c src/socket.c src/loop.c src/pool.c src/managed-pool.c
 
 
 
