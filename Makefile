@@ -1698,6 +1698,9 @@ endif
 #   resolver-loose-queue  the queue limit only applies while every place is
 #                     taken: the test that starts a burst while a place is
 #                     free and no thread can start must fail.
+#   resolver-both-families  an answer waits for the other family's lookup of
+#                     the same name: the test that holds one family while the
+#                     other's answer is due must fail.
 #
 # Each entry of NETWORK_PLANTS is name:source:MACRO; the arms below name the
 # test and what its failure looks like.  test/check-loop-defects.sh is the
@@ -1710,7 +1713,8 @@ NETWORK_PLANTS := clock-backwards:clock:GCU_CLOCK_PLANT_BACKWARDS \
 	resolver-wrong-thread:resolver:GCU_RESOLVER_PLANT_WRONG_THREAD \
 	resolver-cancel-waits:resolver:GCU_RESOLVER_PLANT_CANCEL_WAITS \
 	resolver-free-refused:resolver:GCU_RESOLVER_PLANT_FREE_REFUSED \
-	resolver-loose-queue:resolver:GCU_RESOLVER_PLANT_LOOSE_QUEUE
+	resolver-loose-queue:resolver:GCU_RESOLVER_PLANT_LOOSE_QUEUE \
+	resolver-both-families:resolver:GCU_RESOLVER_PLANT_WAIT_BOTH_FAMILIES
 
 define MODULE_PLANT_RULE
 $(APP_DIR)/plant-$(1)/$(2).o: src/$(2).c $(FLAGS_STAMP) \
@@ -1773,6 +1777,10 @@ else
 		$(APP_DIR)/test-resolver "$(APP_DIR)" "$(APP_DIR)/plant-net-resolver-loose-queue" \
 		'FAILED +\] ResolverThreads\.AQueueIsBoundedWhileAPlaceIsFreeButNoThreadCanStart' \
 		LD_PRELOAD= GTEST_FILTER='ResolverThreads.AQueueIsBoundedWhileAPlaceIsFreeButNoThreadCanStart'; \
+	sh test/check-loop-defects.sh "resolver-both-families (answers paired)" \
+		$(APP_DIR)/test-resolver "$(APP_DIR)" "$(APP_DIR)/plant-net-resolver-both-families" \
+		'FAILED +\] ResolverTest\.EachFamilysAnswerArrivesWhileTheOtherIsStillHeld' \
+		LD_PRELOAD= GTEST_FILTER='ResolverTest.EachFamilysAnswerArrivesWhileTheOtherIsStillHeld'; \
 	printf "\033[0;32mEvery planted network defect was caught.\033[0m\n"
 endif
 

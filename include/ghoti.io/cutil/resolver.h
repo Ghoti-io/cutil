@@ -95,10 +95,29 @@
  * ## Names
  *
  * A name is ASCII: an internationalized name is passed in its A-label
- * (`xn--`) form, as DNS carries it, which keeps the answer the same on every
- * platform (Windows would otherwise convert some names itself and POSIX
- * would not).  A numeric address is accepted too and answered without a
- * query.  At most 253 characters, 254 with a trailing dot.
+ * (`xn--`) form, as DNS carries it, so that no platform converts a Unicode
+ * name on its own (Windows would convert some and POSIX would not).  At
+ * most 253 characters, 254 with a trailing dot.
+ *
+ * A numeric address is answered without a query, by the system's resolver
+ * and by its rules, which this module does not narrow: glibc accepts the
+ * legacy IPv4 forms (`127.1`, `0x7f.1`, `2130706433`), and answers
+ * `::ffff:1.2.3.4` asked as IPv4 with `1.2.3.4`.  A numeric address of the
+ * other family is ::GCU_RESOLVER_NOT_FOUND.  A caller that wants one strict
+ * form parses the name with gcu_socket_address_parse() first.
+ *
+ * ## Loops, exit and unloading
+ *
+ * One resolver may serve lookups on several loops at once, each on its own
+ * thread: a lookup's answer is delivered on the loop it was started on, and
+ * it may be canceled only from that loop's thread.
+ *
+ * A resolver thread may still be in the system's call, holding the
+ * resolver's memory, after gcu_resolver_destroy() returns.  Exiting the
+ * process then is safe: the thread is ended with it.  Unloading this library
+ * (`dlclose`) while one is in a call is not: the thread would return into
+ * code that is gone.  Wait until gcu_resolver_count_running() has been 0
+ * after the last lookup was answered or canceled before unloading.
  */
 
 #ifndef GHOTI_IO_GCU_RESOLVER_H

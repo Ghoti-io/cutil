@@ -46,12 +46,14 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <dirent.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+#include <ghoti.io/cutil/thread.h>
 
 using namespace std;
 using namespace std::chrono;
@@ -78,6 +80,8 @@ struct Script {
   mutex lock;
   condition_variable changed;
   bool closed = false;
+  bool closed4 = false;   // Holds only IPv4 lookups.
+  bool closed6 = false;   // Holds only IPv6 lookups.
   milliseconds timeout{3000};
   int entered = 0;
   int returned = 0;
@@ -90,7 +94,13 @@ struct Script {
 
   void open() {
     lock_guard<mutex> held(lock);
-    closed = false;
+    closed = closed4 = closed6 = false;
+    changed.notify_all();
+  }
+
+  void openFamily(GCU_Socket_Family family) {
+    lock_guard<mutex> held(lock);
+    (family == GCU_SOCKET_IPV4 ? closed4 : closed6) = false;
     changed.notify_all();
   }
 
@@ -122,7 +132,11 @@ struct Script {
       ++self->active;
       self->most_active = max(self->most_active, self->active);
       self->changed.notify_all();
-      self->changed.wait_for(held, self->timeout, [&] { return !self->closed; });
+      self->changed.wait_for(held, self->timeout, [&] {
+        return !self->closed
+          && !(family == GCU_SOCKET_IPV4 && self->closed4)
+          && !(family == GCU_SOCKET_IPV6 && self->closed6);
+      });
       --self->active;
       ++self->returned;
       self->changed.notify_all();
@@ -517,6 +531,276 @@ TEST_F(ResolverTest, MoreAddressesThanTheLimitIsALimitNotAShorterList) {
   // Exactly at the limit is not over it.
   EXPECT_EQ(GCU_RESOLVER_OK, two.status);
   EXPECT_EQ(2u, two.addresses.size());
+}
+
+//
+// Each family's answer on its own (RFC 8305, section 3).
+//
+
+TEST_F(ResolverTest, EachFamilysAnswerArrivesWhileTheOtherIsStillHeld) {
+  // A dialer racing IPv6 and IPv4 must get each family's answer as soon as
+  // it is known.  The IPv6 query is held in the system's call while the IPv4
+  // answer is delivered, and then the reverse.
+  ASSERT_NO_FATAL_FAILURE(scripted());
+  script.timeout = milliseconds(15000);
+  for (int round = 0; round < 2; ++round) {
+    GCU_Socket_Family held = round == 0 ? GCU_SOCKET_IPV6 : GCU_SOCKET_IPV4;
+    GCU_Socket_Family free = round == 0 ? GCU_SOCKET_IPV4 : GCU_SOCKET_IPV6;
+    {
+      lock_guard<mutex> locked(script.lock);
+      (held == GCU_SOCKET_IPV4 ? script.closed4 : script.closed6) = true;
+    }
+    Look heldLook, freeLook;
+    ASSERT_EQ(GCU_RESOLVER_OK, start(heldLook, "both.test", held));
+    ASSERT_EQ(GCU_RESOLVER_OK, start(freeLook, "both.test", free));
+    EXPECT_TRUE(pump([&] { return freeLook.calls.load() > 0; }, 2000))
+      << "round " << round << ": one family's answer waited for the other's";
+    EXPECT_EQ(0, heldLook.calls.load());
+    EXPECT_EQ(GCU_RESOLVER_OK, freeLook.status);
+    script.openFamily(held);
+    ASSERT_TRUE(pump([&] {
+      return heldLook.calls.load() > 0 && freeLook.calls.load() > 0;
+    }));
+    EXPECT_EQ(GCU_RESOLVER_OK, heldLook.status);
+  }
+}
+
+//
+// The threads themselves.
+//
+
+#ifdef __linux__
+/** The threads in this process, from the kernel's own list. */
+static int processThreads() {
+  int count = 0;
+  if (DIR * dir = opendir("/proc/self/task")) {
+    while (struct dirent * entry = readdir(dir)) {
+      if (entry->d_name[0] != '.') {
+        ++count;
+      }
+    }
+    closedir(dir);
+  }
+  return count;
+}
+
+TEST_F(ResolverTest, NoMoreThreadsThanPlacesAndNoneKeptOnceTheWorkIsDone) {
+  // Counted as threads, not as lookups running: three places, ten lookups,
+  // three of them canceled while in their calls and replaced.
+  // Earlier tests' resolver threads end on their own, after their tests
+  // have returned; the baseline is taken once they have (this program starts
+  // no other thread of its own).
+  auto settled = steady_clock::now() + seconds(10);
+  while (processThreads() != 1 && steady_clock::now() < settled) {
+    this_thread::sleep_for(milliseconds(2));
+  }
+  int baseline = processThreads();
+  ASSERT_EQ(1, baseline) << "threads left over from earlier tests";
+  ASSERT_NO_FATAL_FAILURE(scripted(3, 16));
+  script.closed = true;
+  Look looks[13];
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_EQ(GCU_RESOLVER_OK, start(looks[i], "both.test"));
+  }
+  ASSERT_TRUE(script.waitEntered(3));
+  this_thread::sleep_for(milliseconds(50));
+  EXPECT_EQ(baseline + 3, processThreads());
+  // Cancel whichever three are in their calls; their threads stay (blocked),
+  // so the replacements must wait for them rather than get threads of their
+  // own.
+  int canceled = 0;
+  for (int i = 0; i < 10 && canceled < 3; ++i) {
+    if (gcu_resolver_count_running(resolver) == 0) break;
+    ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_lookup_cancel(&looks[i].lookup));
+    ++canceled;
+  }
+  for (int i = 10; i < 13; ++i) {
+    ASSERT_EQ(GCU_RESOLVER_OK, start(looks[i], "v4.test"));
+  }
+  this_thread::sleep_for(milliseconds(50));
+  EXPECT_EQ(baseline + 3, processThreads());
+  EXPECT_EQ(3u, gcu_resolver_count_running(resolver));
+  script.open();
+  ASSERT_TRUE(pump([&] {
+    int answered = 0;
+    for (Look & l : looks) answered += l.calls.load();
+    return answered == 13 - canceled;
+  }));
+  // Every thread ends once the queue is empty; none is kept idle.
+  auto end = steady_clock::now() + seconds(5);
+  while (processThreads() != baseline && steady_clock::now() < end) {
+    this_thread::sleep_for(milliseconds(2));
+  }
+  EXPECT_EQ(baseline, processThreads()) << "a resolver thread was kept";
+}
+
+TEST(ResolverThreads, AThreadThatCannotStartRefusesOnlyWhenNoThreadWillTakeTheLookup) {
+  // pthread_create fails with EAGAIN once the user's thread count is at
+  // RLIMIT_NPROC, which a forked child can lower for itself.  Root is
+  // exempt from the limit.
+  if (geteuid() == 0) {
+    GTEST_SKIP() << "RLIMIT_NPROC does not bind root";
+  }
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    // 2: no thread could start, and the start said so with the record idle.
+    // 3: a thread was running, so the start was accepted and answered.
+    // 10+: setup failed; 99: the limit did not stop a thread here.
+    GCU_Loop * loop = nullptr;
+    if (gcu_loop_create(&loop, nullptr) != GCU_LOOP_OK) _exit(10);
+    Script script;
+    script.closed = true;
+    GCU_Resolver_Config config;
+    gcu_resolver_config_default(&config);
+    config.max_running = 2;
+    config.query = &Script::query;
+    config.query_data = &script;
+    GCU_Resolver * resolver = nullptr;
+    if (gcu_resolver_create(&resolver, &config) != GCU_RESOLVER_OK) _exit(11);
+    // A first lookup with its thread started before the limit, and held.
+    Look first;
+    if (gcu_resolver_lookup_start(resolver, loop, &first.lookup, "both.test",
+          1, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM) != GCU_RESOLVER_OK) _exit(12);
+    if (!script.waitEntered(1)) _exit(13);
+    struct rlimit none = {1, 1};
+    if (setrlimit(RLIMIT_NPROC, &none) != 0) _exit(14);
+    pthread_t probe;
+    if (pthread_create(&probe, nullptr, [](void *) -> void * { return nullptr; },
+          nullptr) == 0) {
+      pthread_join(probe, nullptr);
+      _exit(99);
+    }
+    // The second lookup's thread cannot start, but the first lookup's thread
+    // will take it after its own: accepted.
+    Look second;
+    if (gcu_resolver_lookup_start(resolver, loop, &second.lookup, "v4.test",
+          1, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM) != GCU_RESOLVER_OK) _exit(20);
+    script.open();
+    auto end = steady_clock::now() + seconds(8);
+    while ((!first.calls.load() || !second.calls.load())
+        && steady_clock::now() < end) {
+      gcu_loop_run_once(loop, 10);
+    }
+    if (!first.calls.load() || !second.calls.load()) _exit(21);
+    // Now no thread runs: the queue emptied and the thread ended.  A start
+    // that cannot get a thread has nothing to take its lookup.
+    end = steady_clock::now() + seconds(5);
+    while (gcu_resolver_count_running(resolver) != 0
+        && steady_clock::now() < end) {
+      gcu_thread_sleep(1);
+    }
+    gcu_thread_sleep(50);
+    Look third;
+    GCU_Resolver_Result r = gcu_resolver_lookup_start(resolver, loop,
+      &third.lookup, "v4.test", 1, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM);
+    if (r != GCU_RESOLVER_ERR_OS) _exit(30 + (int)r);
+    if (gcu_resolver_lookup_is_pending(&third.lookup)) _exit(40);
+    if (gcu_resolver_count_queued(resolver) != 0) _exit(41);
+    gcu_resolver_destroy(resolver);
+    gcu_loop_destroy(loop);
+    _exit(3);
+  }
+  int status = 0;
+  ASSERT_EQ(child, waitpid(child, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status)) << "the child died: " << status;
+  if (WEXITSTATUS(status) == 99) {
+    GTEST_SKIP() << "RLIMIT_NPROC did not stop a thread in this environment";
+  }
+  EXPECT_EQ(3, WEXITSTATUS(status));
+}
+#endif
+
+//
+// One resolver, several loops.
+//
+
+TEST(ResolverLoops, OneResolverServesSeveralLoopsEachOnItsOwnThread) {
+  if (!GCU_LOOP_SUPPORTED) {
+    GTEST_SKIP() << "no event loop on this platform";
+  }
+  // A library that runs a loop per thread shares one resolver among them:
+  // each lookup's answer arrives on the loop it was started on.
+  GCU_Resolver * resolver = nullptr;
+  ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_create(&resolver, nullptr));
+  const int kLoops = 3;
+  const int kEach = 6;
+  atomic<int> wrongThread{0};
+  atomic<int> answered{0};
+  atomic<int> failures{0};
+  vector<thread> threads;
+  for (int t = 0; t < kLoops; ++t) {
+    threads.emplace_back([&, t] {
+      GCU_Loop * loop = nullptr;
+      if (gcu_loop_create(&loop, nullptr) != GCU_LOOP_OK) {
+        ++failures;
+        return;
+      }
+      Look looks[kEach];
+      for (int i = 0; i < kEach; ++i) {
+        looks[i].then = [&](Look & self) {
+          if (self.tid != this_thread::get_id()) ++wrongThread;
+          ++answered;
+        };
+        char name[32];
+        snprintf(name, sizeof(name), "127.0.0.%d", t * kEach + i + 1);
+        if (gcu_resolver_lookup_start(resolver, loop, &looks[i].lookup, name,
+              80, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM) != GCU_RESOLVER_OK) {
+          ++failures;
+        }
+      }
+      auto end = steady_clock::now() + seconds(10);
+      bool done = false;
+      while (!done && steady_clock::now() < end) {
+        gcu_loop_run_once(loop, 10);
+        done = true;
+        for (Look & l : looks) done = done && l.calls.load() > 0;
+      }
+      for (Look & l : looks) {
+        if (gcu_resolver_lookup_is_pending(&l.lookup)) {
+          gcu_resolver_lookup_cancel(&l.lookup);
+          ++failures;
+        }
+        else if (l.status != GCU_RESOLVER_OK) {
+          ++failures;
+        }
+      }
+      gcu_loop_destroy(loop);
+    });
+  }
+  for (thread & t : threads) t.join();
+  gcu_resolver_destroy(resolver);
+  EXPECT_EQ(0, failures.load());
+  EXPECT_EQ(0, wrongThread.load());
+  EXPECT_EQ(kLoops * kEach, answered.load());
+}
+
+TEST(ResolverLoops, ALookupIsCanceledOnlyFromItsOwnLoopsThread) {
+  if (!GCU_LOOP_SUPPORTED) {
+    GTEST_SKIP() << "no event loop on this platform";
+  }
+  GCU_Resolver * resolver = nullptr;
+  ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_create(&resolver, nullptr));
+  GCU_Loop * mine = nullptr;
+  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_create(&mine, nullptr));
+  Look l;
+  ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_lookup_start(resolver, mine,
+    &l.lookup, "127.0.0.1", 80, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM));
+  GCU_Resolver_Result fromOther = GCU_RESOLVER_OK;
+  thread([&] {
+    GCU_Loop * other = nullptr;
+    gcu_loop_create(&other, nullptr);
+    fromOther = gcu_resolver_lookup_cancel(&l.lookup);
+    gcu_loop_destroy(other);
+  }).join();
+  EXPECT_EQ(GCU_RESOLVER_ERR_THREAD, fromOther);
+  auto end = steady_clock::now() + seconds(8);
+  while (!l.calls.load() && steady_clock::now() < end) {
+    gcu_loop_run_once(mine, 10);
+  }
+  EXPECT_EQ(1, l.calls.load());
+  gcu_resolver_destroy(resolver);
+  gcu_loop_destroy(mine);
 }
 
 //
@@ -1088,6 +1372,27 @@ TEST_F(ResolverTest, TheSystemResolverAnswersNumericAddressesForTheirFamily) {
   ASSERT_EQ(1u, udp.addresses.size());
   EXPECT_EQ("192.0.2.9:53", text(udp.addresses[0]));
 }
+
+#ifdef __GLIBC__
+TEST_F(ResolverTest, NumericNamesFollowTheSystemResolversRules) {
+  // Documented, not chosen: the module passes literals to the system and
+  // does not narrow its rules.  These are glibc's.
+  ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_create(&resolver, nullptr));
+  Look shortForm, mapped;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(shortForm, "127.1", GCU_SOCKET_IPV4, 80));
+  ASSERT_EQ(GCU_RESOLVER_OK,
+    start(mapped, "::ffff:192.0.2.4", GCU_SOCKET_IPV4, 80));
+  ASSERT_TRUE(pump([&] {
+    return shortForm.calls.load() && mapped.calls.load();
+  }));
+  ASSERT_EQ(GCU_RESOLVER_OK, shortForm.status);
+  ASSERT_EQ(1u, shortForm.addresses.size());
+  EXPECT_EQ("127.0.0.1:80", text(shortForm.addresses[0]));
+  ASSERT_EQ(GCU_RESOLVER_OK, mapped.status);
+  ASSERT_EQ(1u, mapped.addresses.size());
+  EXPECT_EQ("192.0.2.4:80", text(mapped.addresses[0]));
+}
+#endif
 
 } // namespace
 

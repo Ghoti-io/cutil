@@ -45,6 +45,13 @@ known and the IPv4 answer separately, and a single combined `getaddrinfo` call
 returns nothing until it has both. A caller that wants both starts two
 lookups, which also lets it cancel one when the other has already connected.
 
+Two lookups run in two threads, and each answer is posted when its own call
+returns: nothing in the resolver relates the two. A test holds the IPv6
+query in the system's call while the IPv4 answer is delivered, then the
+reverse. `make check-network-defects` builds a resolver that holds an answer
+until the other family's lookup of the same name has its answer too, and
+requires that test to fail.
+
 The flag `AI_ADDRCONFIG` is not set. It makes the answer depend on which
 interfaces happen to be up when the call is made, which is a policy for the
 dialer to apply, and a lookup that asked for one family has already said what
@@ -60,14 +67,55 @@ with `PTHREAD_CREATE_DETACHED`, or `CreateThread` with its handle closed at
 once), and are never joined.
 
 The offload pool (`pool.h`) was not used, because its teardown joins its
-workers by design, which is the wait this module must not have. `thread.h` was
-not used either: it keeps a record of every thread for joining, and a thread
-that is never joined leaves that record behind.
+workers by design, which is the wait this module must not have. `thread.h` is
+not used either. Its detach now frees a thread's record when the thread ends,
+so the leak that first ruled it out is gone, but it would still add work and
+no correctness here. A `thread.h` thread is entered in a process-wide table
+under a lock, and the library tears that table down at exit while a resolver
+thread can still be in `getaddrinfo`. Its threads also start with the
+creator's signal mask (§2a), so the mask would have to be set around it all
+the same. A raw detached thread needs neither and is three calls.
 
 A thread starts when a lookup is queued and every running thread is busy, up
 to the cap. It takes lookups from the queue until the queue is empty and then
 ends, so an idle resolver holds no threads, and destroying one has no thread
 to stop.
+
+Those claims are measured in threads, not lookups, because a canceled
+lookup's thread is still a thread. On Linux a test counts the process's
+threads in `/proc/self/task`. It holds ten lookups with three places,
+cancels three in their calls, and starts three more. Through all of that
+there are exactly three resolver threads, and none once the work is
+answered. With the cap check removed from the start, the count rises to
+eleven and the test fails.
+
+A thread that cannot start (`pthread_create` refused) refuses the lookup only
+when no thread exists to take it. A thread already running will reach the
+queue, so the start is accepted. A test lowers `RLIMIT_NPROC` in a forked
+child to make thread creation fail, and shows both arms. Root is exempt from
+the limit, so the test skips there.
+
+### 1a. Several loops, one resolver
+
+A resolver is not tied to a loop: each lookup records the loop it was
+started on, posts its answer there, and checks the caller is that loop's
+thread when it is canceled. So one resolver serves a library that runs a
+loop per thread, and its cap then bounds the threads in the system's
+resolver for all of them together, which is the point of sharing it. A test
+runs three loops on three threads against one resolver and checks every
+answer arrives on its own loop's thread, and that a cancel from another
+loop's thread is refused.
+
+### 1b. Exit and unloading
+
+A canceled lookup's thread may outlive the resolver, in the system's call.
+That is safe at process exit: the thread ends with the process, and the
+resolver's memory it holds comes from the caller's allocator, which is not
+torn down at exit. Unloading the library while a thread is in a call is not
+safe, because the thread would return into unmapped code. The header says
+how to wait for it: `gcu_resolver_count_running()` reaching 0 after the last
+lookup was answered or canceled. The resolver cannot do that wait itself
+without breaking §4 and §5.
 
 ### 2a. The threads block every signal
 
@@ -188,6 +236,16 @@ in its A-label (`xn--`) form. Windows' `GetAddrInfoW` would convert some
 Unicode names itself and POSIX `getaddrinfo` would not, so accepting them would
 make the answer depend on the platform. Converting a name to its A-label form
 is a job for the caller's Unicode library.
+
+A numeric address is the system resolver's to parse, and this module does
+not narrow its rules. On glibc that means the legacy IPv4 forms (`127.1`,
+`0x7f.1`, a bare 32-bit number) are accepted, and `::ffff:1.2.3.4` asked as
+IPv4 is answered with `1.2.3.4`. Windows and other C libraries differ in
+detail, so the answer to a numeric name is not the same on every platform.
+A literal of the other family is not found: `getaddrinfo` returns
+`EAI_ADDRFAMILY`, which maps to not found. A caller that wants one strict
+form parses with `gcu_socket_address_parse()` first and needs no lookup at
+all.
 
 An answer with more than `max_addresses` addresses is `ERR_LIMIT`, not the
 first `max_addresses` of them. A silently shortened list is a different answer

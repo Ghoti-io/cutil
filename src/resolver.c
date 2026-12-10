@@ -66,6 +66,8 @@
  *     is freed while its record still points at it.
  *   - `GCU_RESOLVER_PLANT_LOOSE_QUEUE`: the queue limit is enforced only
  *     while every place is taken, so a burst is accepted whole.
+ *   - `GCU_RESOLVER_PLANT_WAIT_BOTH_FAMILIES`: an answer is held until the
+ *     other family's lookup for the same name has been answered too.
  */
 
 #include <stdlib.h>
@@ -94,7 +96,8 @@
 #include <sys/types.h>
 #endif
 
-#ifdef GCU_RESOLVER_PLANT_CANCEL_WAITS
+#if defined(GCU_RESOLVER_PLANT_CANCEL_WAITS) \
+  || defined(GCU_RESOLVER_PLANT_WAIT_BOTH_FAMILIES)
 #include <ghoti.io/cutil/thread.h>
 #endif
 
@@ -548,6 +551,25 @@ static void gcu_resolver_deliver(GCU_Loop_Op * op, void * user_data) {
 // The threads.
 //
 
+#ifdef GCU_RESOLVER_PLANT_WAIT_BOTH_FAMILIES
+/** Whether the other family's lookup of the same name is still unanswered. */
+static bool gcu_resolver_sibling_unanswered(
+  GCU_Resolver * resolver, const GCU_Resolver_Job * job) {
+  GCU_Resolver_Job * lists[2] = {resolver->queue_head, resolver->active};
+  for (int i = 0; i < 2; ++i) {
+    for (GCU_Resolver_Job * at = lists[i]; at; at = at->next) {
+      if (at != job && !at->canceled && at->loop == job->loop
+          && at->family != job->family && strcmp(at->name, job->name) == 0
+          && (at->state == GCU_RESOLVER_JOB_QUEUED
+              || at->state == GCU_RESOLVER_JOB_RUNNING)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+#endif
+
 /**
  * One thread: take queued jobs until there are none, then end.  A thread is
  * never kept idle, so nothing ever has to stop one.
@@ -584,6 +606,15 @@ static void gcu_resolver_work(GCU_Resolver * resolver) {
       continue;
     }
     job->state = GCU_RESOLVER_JOB_POSTED;
+#ifdef GCU_RESOLVER_PLANT_WAIT_BOTH_FAMILIES
+    // The planted defect: an answer waits until the lookup of the other
+    // family for the same name on the same loop has its answer too.
+    while (gcu_resolver_sibling_unanswered(resolver, job) && !job->canceled) {
+      GCU_MUTEX_UNLOCK(resolver->mutex);
+      gcu_thread_sleep(1);
+      GCU_MUTEX_LOCK(resolver->mutex);
+    }
+#endif
 #ifdef GCU_RESOLVER_PLANT_WRONG_THREAD
     GCU_MUTEX_UNLOCK(resolver->mutex);
     gcu_resolver_deliver(&job->post, job);
