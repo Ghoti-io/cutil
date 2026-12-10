@@ -175,8 +175,9 @@ undone, since a `WSACleanup` racing a socket another thread still holds is the
 worse hazard.  A new IPv6 socket is IPv6-only on every platform (Linux
 defaults to dual-stack, Windows does not); an option turns it off.
 
-An address is a number.  Names are not resolved here (that is the offload
-pool's job and a later library's), and parsing refuses anything that is not a
+An address is a number.  Names are not resolved here: `resolver.h` turns a
+name into addresses off the loop's thread and posts the answer back (see
+`resolver.md`), and parsing refuses anything that is not a
 dotted quad or colon-hex.  `gcu_socket_error_kind()` sorts an OS error code
 into the dozen cases a caller acts on, the same way on every platform, and the
 raw code stays available for `gcu_error_string()`.

@@ -1,0 +1,737 @@
+/**
+ * @file
+ *
+ * Tests for the resolver (resolver.h): answers arrive on the loop's thread,
+ * cancel and destroy never wait for the system's call, a canceled lookup
+ * keeps its place against the cap until its call returns, and the limits
+ * refuse rather than shorten.
+ *
+ * Most tests answer through a scripted query in place of the system's
+ * resolver, so that a test decides when a lookup is in its call and when it
+ * returns, and needs no name server.  The system's resolver is asked only
+ * for numeric addresses, which it answers without one.
+ *
+ * `make check-network-defects` builds the library with an answer delivered
+ * from the lookup's thread, and with a cancel that waits for the call, and
+ * requires the two tests named there to fail.
+ *
+ * Copyright 2026 by Corey Pennycuff
+ */
+
+#include <gtest/gtest.h>
+#include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/cutil/resolver.h>
+#include <ghoti.io/cutil/socket.h>
+
+#include "hang-guard.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace std;
+using namespace std::chrono;
+
+namespace {
+
+/**
+ * Answers in place of the system's resolver.  Names it knows:
+ *
+ *   both.test   two IPv4 and one IPv6 address, whatever was asked
+ *   v4.test     one IPv4 address; nothing for IPv6
+ *   two.test    exactly two IPv4 addresses
+ *   many.test   three addresses: a limit below that is ERR_LIMIT
+ *   again.test  TRY_AGAIN
+ *   odd.test    a result the contract does not allow
+ *
+ * Anything else is NOT_FOUND.  While `closed`, every call waits for the
+ * gate to open (or for `timeout`, so that a defect cannot hang the test).
+ */
+struct Script {
+  mutex lock;
+  condition_variable changed;
+  bool closed = false;
+  milliseconds timeout{3000};
+  int entered = 0;
+  int returned = 0;
+  int active = 0;
+  int most_active = 0;
+  set<thread::id> threads;
+
+  void open() {
+    lock_guard<mutex> held(lock);
+    closed = false;
+    changed.notify_all();
+  }
+
+  /** Wait until @p n calls have entered. */
+  bool waitEntered(int n, milliseconds limit = milliseconds(5000)) {
+    unique_lock<mutex> held(lock);
+    return changed.wait_for(held, limit, [&] { return entered >= n; });
+  }
+
+  int returnedNow() {
+    lock_guard<mutex> held(lock);
+    return returned;
+  }
+
+  static GCU_Resolver_Result query(void * data, const char * name,
+      GCU_Socket_Family family, GCU_Socket_Type, GCU_Socket_Address * out,
+      size_t capacity, size_t * count, int * error) {
+    Script * self = static_cast<Script *>(data);
+    {
+      unique_lock<mutex> held(self->lock);
+      self->threads.insert(this_thread::get_id());
+      ++self->entered;
+      ++self->active;
+      self->most_active = max(self->most_active, self->active);
+      self->changed.notify_all();
+      self->changed.wait_for(held, self->timeout, [&] { return !self->closed; });
+      --self->active;
+      ++self->returned;
+      self->changed.notify_all();
+    }
+    string n = name;
+    vector<GCU_Socket_Address> found;
+    GCU_Socket_Address a;
+    if (n == "both.test") {
+      gcu_socket_address_parse(&a, "192.0.2.1", 9);
+      found.push_back(a);
+      gcu_socket_address_parse(&a, "2001:db8::1", 9);
+      found.push_back(a);
+      gcu_socket_address_parse(&a, "192.0.2.2", 9);
+      found.push_back(a);
+    }
+    else if (n == "v4.test" && family == GCU_SOCKET_IPV4) {
+      gcu_socket_address_parse(&a, "198.51.100.7", 0);
+      found.push_back(a);
+    }
+    else if (n == "two.test") {
+      for (const char * text : {"203.0.113.8", "203.0.113.9"}) {
+        gcu_socket_address_parse(&a, text, 0);
+        found.push_back(a);
+      }
+    }
+    else if (n == "many.test") {
+      for (const char * text : {"203.0.113.1", "203.0.113.2", "203.0.113.3"}) {
+        gcu_socket_address_parse(&a, text, 0);
+        found.push_back(a);
+      }
+    }
+    else if (n == "again.test") {
+      *error = 77;
+      return GCU_RESOLVER_TRY_AGAIN;
+    }
+    else if (n == "odd.test") {
+      *error = 5;
+      return static_cast<GCU_Resolver_Result>(999);
+    }
+    if (found.empty()) {
+      return GCU_RESOLVER_NOT_FOUND;
+    }
+    if (found.size() > capacity) {
+      return GCU_RESOLVER_ERR_LIMIT;
+    }
+    memcpy(out, found.data(), found.size() * sizeof(GCU_Socket_Address));
+    *count = found.size();
+    return GCU_RESOLVER_OK;
+  }
+};
+
+/**
+ * A lookup record with a copy of what its answer said and the thread its
+ * callback ran on.  Never copied or moved: the resolver holds its address.
+ */
+struct Look {
+  GCU_Resolver_Lookup lookup;
+  atomic<int> calls{0};
+  thread::id tid;
+  GCU_Resolver_Result status = GCU_RESOLVER_RESULT_COUNT;
+  int error = -1;
+  string name;
+  GCU_Socket_Family family = (GCU_Socket_Family)0;
+  GCU_Socket_Type type = (GCU_Socket_Type)0;
+  vector<GCU_Socket_Address> addresses;
+  bool addressesNull = false;
+  function<void(Look &)> then;
+
+  Look() { gcu_resolver_lookup_init(&lookup, &Look::cb, this); }
+  Look(const Look &) = delete;
+  Look & operator=(const Look &) = delete;
+
+  static void cb(GCU_Resolver_Lookup *, const GCU_Resolver_Answer * a,
+      void * user) {
+    Look * self = static_cast<Look *>(user);
+    self->tid = this_thread::get_id();
+    self->status = a->status;
+    self->error = a->error;
+    self->name = a->name ? a->name : "";
+    self->family = a->family;
+    self->type = a->type;
+    self->addressesNull = a->addresses == nullptr;
+    self->addresses.assign(a->addresses, a->addresses + a->count);
+    EXPECT_EQ(sizeof(GCU_Resolver_Answer), a->size);
+    ++self->calls;
+    if (self->then) {
+      self->then(*self);
+    }
+  }
+};
+
+string text(const GCU_Socket_Address & a) {
+  char buffer[GCU_SOCKET_ADDRESS_STRING_MAX];
+  EXPECT_EQ(GCU_SOCKET_OK, gcu_socket_address_format(&a, buffer, sizeof(buffer)));
+  return buffer;
+}
+
+class ResolverTest : public ghoti_test::HangGuarded<60> {
+protected:
+  GCU_Loop * loop = nullptr;
+  GCU_Resolver * resolver = nullptr;
+  Script script;
+
+  void SetUp() override {
+    ghoti_test::HangGuarded<60>::SetUp();
+    if (!GCU_LOOP_SUPPORTED) {
+      GTEST_SKIP() << "no event loop on this platform";
+    }
+    ASSERT_EQ(GCU_LOOP_OK, gcu_loop_create(&loop, nullptr));
+  }
+
+  void TearDown() override {
+    // A test that left the gate closed would leave threads waiting out the
+    // script's timeout after the script is gone.
+    script.open();
+    gcu_resolver_destroy(resolver);
+    resolver = nullptr;
+    if (loop) {
+      EXPECT_EQ(GCU_LOOP_OK, gcu_loop_destroy(loop));
+      loop = nullptr;
+    }
+    // Threads still in the script must leave it before it goes out of scope.
+    auto end = steady_clock::now() + seconds(10);
+    while (steady_clock::now() < end) {
+      {
+        lock_guard<mutex> held(script.lock);
+        if (script.active == 0) break;
+      }
+      this_thread::sleep_for(milliseconds(5));
+    }
+    ghoti_test::HangGuarded<60>::TearDown();
+  }
+
+  /** A resolver answering through the script, with these limits. */
+  void scripted(size_t running = 8, size_t queued = 256, size_t addresses = 64,
+      const GCU_Allocator * allocator = nullptr) {
+    GCU_Resolver_Config config;
+    gcu_resolver_config_default(&config);
+    config.max_running = running;
+    config.max_queued = queued;
+    config.max_addresses = addresses;
+    config.query = &Script::query;
+    config.query_data = &script;
+    config.allocator = allocator;
+    ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_create(&resolver, &config));
+  }
+
+  GCU_Resolver_Result start(Look & l, const char * name,
+      GCU_Socket_Family family = GCU_SOCKET_IPV4, uint16_t port = 443,
+      GCU_Socket_Type type = GCU_SOCKET_STREAM) {
+    return gcu_resolver_lookup_start(
+      resolver, loop, &l.lookup, name, port, family, type);
+  }
+
+  /** Run the loop until @p done or the time is up. */
+  bool pump(const function<bool()> & done, int limitMs = 8000) {
+    auto end = steady_clock::now() + milliseconds(limitMs);
+    while (!done()) {
+      if (steady_clock::now() > end) return false;
+      EXPECT_EQ(GCU_LOOP_OK, gcu_loop_run_once(loop, 10));
+    }
+    return true;
+  }
+
+  /** Run the loop for a fixed time, delivering whatever comes. */
+  void settle(int ms) {
+    auto end = steady_clock::now() + milliseconds(ms);
+    while (steady_clock::now() < end) {
+      EXPECT_EQ(GCU_LOOP_OK, gcu_loop_run_once(loop, 5));
+    }
+  }
+
+  /** Wait, without the loop, until the resolver has nothing running. */
+  bool drained(int limitMs = 8000) {
+    auto end = steady_clock::now() + milliseconds(limitMs);
+    while (gcu_resolver_count_running(resolver) != 0) {
+      if (steady_clock::now() > end) return false;
+      this_thread::sleep_for(milliseconds(2));
+    }
+    return true;
+  }
+};
+
+//
+// Delivery.
+//
+
+TEST_F(ResolverTest, AnswersArriveOnTheLoopThreadAndNeverInsideStart) {
+  ASSERT_NO_FATAL_FAILURE(scripted());
+  Look l;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(l, "both.test"));
+  EXPECT_EQ(0, l.calls.load()) << "answered from inside start";
+  EXPECT_TRUE(gcu_resolver_lookup_is_pending(&l.lookup));
+  // The lookup itself ran on a thread of the resolver's ...
+  ASSERT_TRUE(script.waitEntered(1));
+  ASSERT_TRUE(pump([&] { return l.calls.load() > 0; }));
+  {
+    lock_guard<mutex> held(script.lock);
+    ASSERT_EQ(1u, script.threads.size());
+    EXPECT_EQ(0u, script.threads.count(this_thread::get_id()));
+  }
+  // ... and its answer came back to this one, the loop's.
+  EXPECT_EQ(this_thread::get_id(), l.tid);
+  EXPECT_EQ(1, l.calls.load());
+  EXPECT_FALSE(gcu_resolver_lookup_is_pending(&l.lookup));
+}
+
+TEST_F(ResolverTest, AnAnswerHoldsOnlyTheFamilyAskedForEachWithThePort) {
+  ASSERT_NO_FATAL_FAILURE(scripted());
+  Look v4, v6;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(v4, "both.test", GCU_SOCKET_IPV4, 443));
+  ASSERT_EQ(GCU_RESOLVER_OK, start(v6, "both.test", GCU_SOCKET_IPV6, 8443,
+    GCU_SOCKET_DATAGRAM));
+  ASSERT_TRUE(pump([&] { return v4.calls.load() && v6.calls.load(); }));
+
+  EXPECT_EQ(GCU_RESOLVER_OK, v4.status);
+  EXPECT_EQ("both.test", v4.name);
+  EXPECT_EQ(GCU_SOCKET_IPV4, v4.family);
+  EXPECT_EQ(GCU_SOCKET_STREAM, v4.type);
+  ASSERT_EQ(2u, v4.addresses.size());
+  // In the order the resolver gave them.
+  EXPECT_EQ("192.0.2.1:443", text(v4.addresses[0]));
+  EXPECT_EQ("192.0.2.2:443", text(v4.addresses[1]));
+  EXPECT_EQ(sizeof(GCU_Socket_Address), v4.addresses[0].size);
+
+  EXPECT_EQ(GCU_RESOLVER_OK, v6.status);
+  EXPECT_EQ(GCU_SOCKET_DATAGRAM, v6.type);
+  ASSERT_EQ(1u, v6.addresses.size());
+  EXPECT_EQ("[2001:db8::1]:8443", text(v6.addresses[0]));
+}
+
+TEST_F(ResolverTest, FailuresArriveAsAnswersWithNoAddresses) {
+  ASSERT_NO_FATAL_FAILURE(scripted());
+  Look missing, wrongFamily, again, odd;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(missing, "nowhere.test"));
+  ASSERT_EQ(GCU_RESOLVER_OK, start(wrongFamily, "v4.test", GCU_SOCKET_IPV6));
+  ASSERT_EQ(GCU_RESOLVER_OK, start(again, "again.test"));
+  ASSERT_EQ(GCU_RESOLVER_OK, start(odd, "odd.test"));
+  ASSERT_TRUE(pump([&] {
+    return missing.calls.load() && wrongFamily.calls.load()
+      && again.calls.load() && odd.calls.load();
+  }));
+  EXPECT_EQ(GCU_RESOLVER_NOT_FOUND, missing.status);
+  EXPECT_EQ(GCU_RESOLVER_NOT_FOUND, wrongFamily.status);
+  EXPECT_EQ(GCU_RESOLVER_TRY_AGAIN, again.status);
+  EXPECT_EQ(77, again.error);
+  // A result a query may not give is answered as the system refusing.
+  EXPECT_EQ(GCU_RESOLVER_ERR_OS, odd.status);
+  EXPECT_EQ(5, odd.error);
+  for (Look * l : {&missing, &wrongFamily, &again, &odd}) {
+    EXPECT_TRUE(l->addresses.empty());
+    EXPECT_TRUE(l->addressesNull);
+  }
+}
+
+TEST_F(ResolverTest, MoreAddressesThanTheLimitIsALimitNotAShorterList) {
+  ASSERT_NO_FATAL_FAILURE(scripted(8, 256, 2));
+  Look many, two;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(many, "many.test"));
+  ASSERT_EQ(GCU_RESOLVER_OK, start(two, "two.test"));
+  ASSERT_TRUE(pump([&] { return many.calls.load() && two.calls.load(); }));
+  EXPECT_EQ(GCU_RESOLVER_ERR_LIMIT, many.status);
+  EXPECT_TRUE(many.addresses.empty());
+  // Exactly at the limit is not over it.
+  EXPECT_EQ(GCU_RESOLVER_OK, two.status);
+  EXPECT_EQ(2u, two.addresses.size());
+}
+
+//
+// Cancel and destroy never wait.
+//
+
+TEST_F(ResolverTest, CancelReturnsWhileTheLookupIsStillInTheSystemCall) {
+  ASSERT_NO_FATAL_FAILURE(scripted());
+  script.closed = true;
+  Look l;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(l, "both.test"));
+  ASSERT_TRUE(script.waitEntered(1));
+  ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_lookup_cancel(&l.lookup));
+  // The call is still blocked: cancel did not wait for it.
+  EXPECT_EQ(0, script.returnedNow()) << "cancel waited for the system's call";
+  EXPECT_FALSE(gcu_resolver_lookup_is_pending(&l.lookup));
+  EXPECT_EQ(1u, gcu_resolver_count_running(resolver));
+
+  // Its late answer is dropped.
+  script.open();
+  ASSERT_TRUE(drained());
+  settle(100);
+  EXPECT_EQ(0, l.calls.load());
+}
+
+TEST_F(ResolverTest, ACanceledLookupKeepsItsPlaceUntilItsCallReturns) {
+  // One place, one waiting.  The cap is on threads in the system's call, and
+  // a canceled lookup's thread is still in it.
+  ASSERT_NO_FATAL_FAILURE(scripted(1, 1));
+  script.closed = true;
+  Look a, b, c;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(a, "both.test"));
+  ASSERT_TRUE(script.waitEntered(1));
+  ASSERT_EQ(GCU_RESOLVER_OK, start(b, "v4.test"));
+  EXPECT_EQ(1u, gcu_resolver_count_running(resolver));
+  EXPECT_EQ(1u, gcu_resolver_count_queued(resolver));
+  EXPECT_EQ(GCU_RESOLVER_ERR_LIMIT, start(c, "v4.test"));
+  EXPECT_FALSE(gcu_resolver_lookup_is_pending(&c.lookup));
+
+  ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_lookup_cancel(&a.lookup));
+  EXPECT_EQ(1u, gcu_resolver_count_running(resolver))
+    << "a canceled lookup gave up its place while its thread was still busy";
+  EXPECT_EQ(GCU_RESOLVER_ERR_LIMIT, start(c, "v4.test"));
+
+  // When the canceled call returns, the waiting lookup takes the place.
+  script.open();
+  ASSERT_TRUE(pump([&] { return b.calls.load() > 0; }));
+  EXPECT_EQ(GCU_RESOLVER_OK, b.status);
+  EXPECT_EQ(0, a.calls.load());
+  ASSERT_EQ(GCU_RESOLVER_OK, start(c, "v4.test"));
+  ASSERT_TRUE(pump([&] { return c.calls.load() > 0; }));
+}
+
+TEST_F(ResolverTest, AQueuedLookupCanceledLeavesTheQueueAtOnce) {
+  ASSERT_NO_FATAL_FAILURE(scripted(1, 4));
+  script.closed = true;
+  Look a, b;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(a, "both.test"));
+  ASSERT_TRUE(script.waitEntered(1));
+  ASSERT_EQ(GCU_RESOLVER_OK, start(b, "both.test"));
+  ASSERT_EQ(1u, gcu_resolver_count_queued(resolver));
+  ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_lookup_cancel(&b.lookup));
+  EXPECT_EQ(0u, gcu_resolver_count_queued(resolver));
+  script.open();
+  ASSERT_TRUE(pump([&] { return a.calls.load() > 0; }));
+  settle(50);
+  EXPECT_EQ(0, b.calls.load());
+  lock_guard<mutex> held(script.lock);
+  EXPECT_EQ(1, script.entered) << "a canceled queued lookup was still asked";
+}
+
+/** Counts allocations, so a test can see the last free. */
+struct Counting {
+  atomic<long> live{0};
+  atomic<int> failNext{0};
+};
+void * countMalloc(void * ctx, size_t size) {
+  Counting * c = static_cast<Counting *>(ctx);
+  if (c->failNext.exchange(0)) return nullptr;
+  ++c->live;
+  return malloc(size);
+}
+void * countCalloc(void * ctx, size_t n, size_t size) {
+  Counting * c = static_cast<Counting *>(ctx);
+  if (c->failNext.exchange(0)) return nullptr;
+  ++c->live;
+  return calloc(n, size);
+}
+void * countRealloc(void * ctx, void * p, size_t size) {
+  Counting * c = static_cast<Counting *>(ctx);
+  if (!p) ++c->live;
+  return realloc(p, size);
+}
+void countFree(void * ctx, void * p) {
+  Counting * c = static_cast<Counting *>(ctx);
+  if (p) --c->live;
+  free(p);
+}
+
+TEST_F(ResolverTest, DestroyNeverWaitsDropsEveryAnswerAndTheThreadsFreeTheRest) {
+  Counting counts;
+  GCU_Allocator alloc = {&counts, countMalloc, countCalloc, countRealloc,
+    countFree};
+  ASSERT_NO_FATAL_FAILURE(scripted(1, 4, 64, &alloc));
+  script.closed = true;
+  Look running, queued;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(running, "both.test"));
+  ASSERT_TRUE(script.waitEntered(1));
+  ASSERT_EQ(GCU_RESOLVER_OK, start(queued, "v4.test"));
+  EXPECT_GT(counts.live.load(), 0);
+
+  gcu_resolver_destroy(resolver);
+  resolver = nullptr;
+  EXPECT_EQ(0, script.returnedNow()) << "destroy waited for the system's call";
+  EXPECT_FALSE(gcu_resolver_lookup_is_pending(&running.lookup));
+  EXPECT_FALSE(gcu_resolver_lookup_is_pending(&queued.lookup));
+
+  // The thread finishes on its own and frees the last of it.
+  script.open();
+  auto end = steady_clock::now() + seconds(8);
+  while (counts.live.load() != 0 && steady_clock::now() < end) {
+    EXPECT_EQ(GCU_LOOP_OK, gcu_loop_run_once(loop, 5));
+  }
+  EXPECT_EQ(0, counts.live.load()) << "memory left after the threads ended";
+  settle(50);
+  EXPECT_EQ(0, running.calls.load());
+  EXPECT_EQ(0, queued.calls.load());
+  lock_guard<mutex> held(script.lock);
+  EXPECT_EQ(1, script.entered) << "a lookup queued at destroy was still asked";
+}
+
+TEST_F(ResolverTest, AnAnswerAlreadyPostedIsDroppedByACancel) {
+  ASSERT_NO_FATAL_FAILURE(scripted());
+  Look l;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(l, "both.test"));
+  // Without running the loop: the answer is posted and waits there.
+  ASSERT_TRUE(script.waitEntered(1));
+  ASSERT_TRUE(drained());
+  ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_lookup_cancel(&l.lookup));
+  settle(50);
+  EXPECT_EQ(0, l.calls.load());
+}
+
+TEST_F(ResolverTest, MaxRunningBoundsTheCallsInFlight) {
+  ASSERT_NO_FATAL_FAILURE(scripted(3, 16));
+  script.closed = true;
+  Look looks[7];
+  for (Look & l : looks) {
+    ASSERT_EQ(GCU_RESOLVER_OK, start(l, "both.test"));
+  }
+  ASSERT_TRUE(script.waitEntered(3));
+  this_thread::sleep_for(milliseconds(100));
+  EXPECT_EQ(3u, gcu_resolver_count_running(resolver));
+  EXPECT_EQ(4u, gcu_resolver_count_queued(resolver));
+  script.open();
+  ASSERT_TRUE(pump([&] {
+    for (Look & l : looks) if (!l.calls.load()) return false;
+    return true;
+  }));
+  lock_guard<mutex> held(script.lock);
+  EXPECT_EQ(3, script.most_active);
+  EXPECT_EQ(7, script.entered);
+}
+
+//
+// Records and arguments.
+//
+
+TEST_F(ResolverTest, StartRefusesBadArgumentsAndLeavesTheRecordIdle) {
+  ASSERT_NO_FATAL_FAILURE(scripted());
+  Look l;
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, gcu_resolver_lookup_start(
+    nullptr, loop, &l.lookup, "a.test", 1, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM));
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, gcu_resolver_lookup_start(
+    resolver, nullptr, &l.lookup, "a.test", 1, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM));
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, gcu_resolver_lookup_start(
+    resolver, loop, nullptr, "a.test", 1, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM));
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, start(l, nullptr));
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, start(l, ""));
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, start(l, "a b.test"));
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, start(l, "caf\xc3\xa9.test"))
+    << "a name not in its A-label form";
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, start(l, "a\x7f.test"));
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID,
+    start(l, "a.test", (GCU_Socket_Family)0));
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID,
+    start(l, "a.test", (GCU_Socket_Family)9));
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID,
+    start(l, "a.test", GCU_SOCKET_IPV4, 1, (GCU_Socket_Type)0));
+
+  // A record never initialised, and one without a callback.
+  GCU_Resolver_Lookup raw;
+  memset(&raw, 0, sizeof(raw));
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, gcu_resolver_lookup_start(
+    resolver, loop, &raw, "a.test", 1, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM));
+  gcu_resolver_lookup_init(&raw, nullptr, nullptr);
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, gcu_resolver_lookup_start(
+    resolver, loop, &raw, "a.test", 1, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM));
+
+  EXPECT_FALSE(gcu_resolver_lookup_is_pending(&l.lookup));
+  settle(30);
+  EXPECT_EQ(0, l.calls.load());
+  lock_guard<mutex> held(script.lock);
+  EXPECT_EQ(0, script.entered);
+}
+
+TEST_F(ResolverTest, ANameMayBe253CharactersOr254WithATrailingDot) {
+  ASSERT_NO_FATAL_FAILURE(scripted());
+  string longest(GCU_RESOLVER_NAME_MAX, 'a');
+  Look exact, dotted;
+  EXPECT_EQ(GCU_RESOLVER_OK, start(exact, longest.c_str()));
+  string withDot = longest + ".";
+  EXPECT_EQ(GCU_RESOLVER_OK, start(dotted, withDot.c_str()));
+  Look over, overDotted;
+  string tooLong = longest + "a";
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, start(over, tooLong.c_str()));
+  string tooLongDotted = tooLong + ".";
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, start(overDotted, tooLongDotted.c_str()));
+  ASSERT_TRUE(pump([&] { return exact.calls.load() && dotted.calls.load(); }));
+  EXPECT_EQ(longest, exact.name);
+  EXPECT_EQ(withDot, dotted.name);
+}
+
+TEST_F(ResolverTest, APendingRecordCannotStartAgainAndAnIdleOneCannotBeCanceled) {
+  ASSERT_NO_FATAL_FAILURE(scripted());
+  script.closed = true;
+  Look l;
+  EXPECT_EQ(GCU_RESOLVER_ERR_STATE, gcu_resolver_lookup_cancel(&l.lookup));
+  ASSERT_EQ(GCU_RESOLVER_OK, start(l, "both.test"));
+  EXPECT_EQ(GCU_RESOLVER_ERR_STATE, start(l, "both.test"));
+  ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_lookup_cancel(&l.lookup));
+  EXPECT_EQ(GCU_RESOLVER_ERR_STATE, gcu_resolver_lookup_cancel(&l.lookup));
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, gcu_resolver_lookup_cancel(nullptr));
+  GCU_Resolver_Lookup raw;
+  memset(&raw, 0, sizeof(raw));
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, gcu_resolver_lookup_cancel(&raw));
+  EXPECT_FALSE(gcu_resolver_lookup_is_pending(nullptr));
+  // A canceled record may be started again at once.
+  script.open();
+  ASSERT_EQ(GCU_RESOLVER_OK, start(l, "v4.test"));
+  ASSERT_TRUE(pump([&] { return l.calls.load() > 0; }));
+  EXPECT_EQ(1, l.calls.load());
+  EXPECT_EQ("v4.test", l.name);
+}
+
+TEST_F(ResolverTest, OnlyTheLoopsThreadMayStartOrCancel) {
+  ASSERT_NO_FATAL_FAILURE(scripted());
+  script.closed = true;
+  Look l;
+  GCU_Resolver_Result fromThere = GCU_RESOLVER_OK;
+  thread([&] { fromThere = start(l, "both.test"); }).join();
+  EXPECT_EQ(GCU_RESOLVER_ERR_THREAD, fromThere);
+  EXPECT_FALSE(gcu_resolver_lookup_is_pending(&l.lookup));
+
+  ASSERT_EQ(GCU_RESOLVER_OK, start(l, "both.test"));
+  thread([&] { fromThere = gcu_resolver_lookup_cancel(&l.lookup); }).join();
+  EXPECT_EQ(GCU_RESOLVER_ERR_THREAD, fromThere);
+  EXPECT_TRUE(gcu_resolver_lookup_is_pending(&l.lookup));
+  script.open();
+  ASSERT_TRUE(pump([&] { return l.calls.load() > 0; }));
+}
+
+TEST_F(ResolverTest, TheCallbackMayStartItsRecordAgainAndDestroyTheResolver) {
+  ASSERT_NO_FATAL_FAILURE(scripted());
+  Look l;
+  int rounds = 0;
+  l.then = [&](Look & self) {
+    if (++rounds == 1) {
+      EXPECT_EQ(GCU_RESOLVER_OK, start(self, "v4.test"));
+    }
+    else {
+      gcu_resolver_destroy(resolver);
+      resolver = nullptr;
+    }
+  };
+  ASSERT_EQ(GCU_RESOLVER_OK, start(l, "both.test"));
+  ASSERT_TRUE(pump([&] { return l.calls.load() == 2; }));
+  EXPECT_EQ(nullptr, resolver);
+  EXPECT_EQ("v4.test", l.name);
+}
+
+TEST_F(ResolverTest, OutOfMemoryAtStartIsAnErrorAndTheRecordStaysIdle) {
+  Counting counts;
+  GCU_Allocator alloc = {&counts, countMalloc, countCalloc, countRealloc,
+    countFree};
+  ASSERT_NO_FATAL_FAILURE(scripted(8, 256, 64, &alloc));
+  long before = counts.live.load();
+  counts.failNext = 1;
+  Look l;
+  EXPECT_EQ(GCU_RESOLVER_ERR_OOM, start(l, "both.test"));
+  EXPECT_FALSE(gcu_resolver_lookup_is_pending(&l.lookup));
+  EXPECT_EQ(before, counts.live.load());
+  gcu_resolver_destroy(resolver);
+  resolver = nullptr;
+  EXPECT_EQ(0, counts.live.load());
+}
+
+TEST_F(ResolverTest, CreateRefusesZeroLimitsAndNullAndTheDefaultsAreTheDocumentedOnes) {
+  GCU_Resolver_Config config;
+  gcu_resolver_config_default(&config);
+  EXPECT_EQ(nullptr, config.allocator);
+  EXPECT_EQ(8u, config.max_running);
+  EXPECT_EQ(256u, config.max_queued);
+  EXPECT_EQ(64u, config.max_addresses);
+  EXPECT_EQ(nullptr, config.query);
+  gcu_resolver_config_default(nullptr);
+
+  GCU_Resolver * made = reinterpret_cast<GCU_Resolver *>(0x1);
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, gcu_resolver_create(nullptr, &config));
+  config.max_running = 0;
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, gcu_resolver_create(&made, &config));
+  config.max_running = 1;
+  config.max_addresses = 0;
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, gcu_resolver_create(&made, &config));
+  config.max_addresses = SIZE_MAX;
+  EXPECT_EQ(GCU_RESOLVER_ERR_INVALID, gcu_resolver_create(&made, &config));
+  EXPECT_EQ(reinterpret_cast<GCU_Resolver *>(0x1), made);
+  ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_create(&made, nullptr));
+  EXPECT_EQ(0u, gcu_resolver_count_running(made));
+  EXPECT_EQ(0u, gcu_resolver_count_queued(made));
+  gcu_resolver_destroy(made);
+  gcu_resolver_destroy(nullptr);
+  EXPECT_EQ(0u, gcu_resolver_count_running(nullptr));
+}
+
+TEST_F(ResolverTest, EveryResultHasADistinctName) {
+  set<string> names;
+  for (int r = 0; r < GCU_RESOLVER_RESULT_COUNT; ++r) {
+    const char * name = gcu_resolver_result_string((GCU_Resolver_Result)r);
+    ASSERT_NE(nullptr, name);
+    names.insert(name);
+  }
+  EXPECT_EQ(static_cast<size_t>(GCU_RESOLVER_RESULT_COUNT), names.size());
+  EXPECT_STREQ("unknown resolver result",
+    gcu_resolver_result_string(GCU_RESOLVER_RESULT_COUNT));
+}
+
+//
+// The system's resolver, with numbers only: no name server is needed.
+//
+
+TEST_F(ResolverTest, TheSystemResolverAnswersNumericAddressesForTheirFamily) {
+  ASSERT_EQ(GCU_RESOLVER_OK, gcu_resolver_create(&resolver, nullptr));
+  Look v4, v6, v4AsV6, v6AsV4, udp;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(v4, "127.0.0.1", GCU_SOCKET_IPV4, 80));
+  ASSERT_EQ(GCU_RESOLVER_OK, start(v6, "::1", GCU_SOCKET_IPV6, 81));
+  ASSERT_EQ(GCU_RESOLVER_OK, start(v4AsV6, "127.0.0.1", GCU_SOCKET_IPV6, 82));
+  ASSERT_EQ(GCU_RESOLVER_OK, start(v6AsV4, "::1", GCU_SOCKET_IPV4, 83));
+  ASSERT_EQ(GCU_RESOLVER_OK, start(udp, "192.0.2.9", GCU_SOCKET_IPV4, 53,
+    GCU_SOCKET_DATAGRAM));
+  ASSERT_TRUE(pump([&] {
+    return v4.calls.load() && v6.calls.load() && v4AsV6.calls.load()
+      && v6AsV4.calls.load() && udp.calls.load();
+  }));
+  ASSERT_EQ(GCU_RESOLVER_OK, v4.status);
+  ASSERT_EQ(1u, v4.addresses.size());
+  EXPECT_EQ("127.0.0.1:80", text(v4.addresses[0]));
+  ASSERT_EQ(GCU_RESOLVER_OK, v6.status);
+  ASSERT_EQ(1u, v6.addresses.size());
+  EXPECT_EQ("[::1]:81", text(v6.addresses[0]));
+  EXPECT_EQ(GCU_RESOLVER_NOT_FOUND, v4AsV6.status) << v4AsV6.error;
+  EXPECT_EQ(GCU_RESOLVER_NOT_FOUND, v6AsV4.status) << v6AsV4.error;
+  ASSERT_EQ(GCU_RESOLVER_OK, udp.status);
+  ASSERT_EQ(1u, udp.addresses.size());
+  EXPECT_EQ("192.0.2.9:53", text(udp.addresses[0]));
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+  testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

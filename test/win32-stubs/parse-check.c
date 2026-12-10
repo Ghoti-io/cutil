@@ -25,6 +25,7 @@
 #include <ghoti.io/cutil/clock.h>
 #include <ghoti.io/cutil/socket.h>
 #include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/cutil/resolver.h>
 
 static void loop_callback(GCU_Loop_Op * op, void * user_data) {
   (void)op;

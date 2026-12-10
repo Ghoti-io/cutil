@@ -1,0 +1,161 @@
+# Resolver
+
+**Status:** Implemented. `include/ghoti.io/cutil/resolver.h`,
+`src/resolver.c` and `test/test-resolver.cpp` ship what this describes. The
+Windows arm (`GetAddrInfoW`) is compiled and syntax-checked on every build,
+but its tests have not yet run on Windows.
+
+## Purpose
+
+A server that connects onward (a proxy, a client that follows redirects, a
+mail relay) has host names to turn into addresses, and it runs on an event
+loop that must never block. The operating system's resolver is the only one
+that honors the machine's configuration (its hosts file, its name servers,
+whatever name service the administrator set up), and its one entry point,
+`getaddrinfo` (`GetAddrInfoW` on Windows), blocks for as long as a name server
+takes to answer or to fail to. This module runs that call where blocking does
+no harm and hands the answer back to the loop.
+
+It is not a DNS client. It sends no queries of its own, keeps no cache, and
+knows no record type but addresses; a library that needs those would carry its
+own client, and could reuse this module's threading shape.
+
+## The shape
+
+A lookup is a record the caller owns, like a loop operation (loop.h): the
+caller initializes it, starts it with a name, a port, one address family and a
+socket type, and its callback is entered exactly once, on the loop's thread,
+from inside `gcu_loop_run()` or `gcu_loop_run_once()`, unless it is canceled
+first. The answer carries the addresses (each with the port asked for, in the
+system's order of preference), or a status that says why there are none:
+`NOT_FOUND`, `TRY_AGAIN`, `ERR_LIMIT`, `ERR_OOM` or `ERR_OS`, with the system's
+own error code beside it.
+
+Starting and canceling happen on the loop's thread, which is the one thread
+the loop's other operations are started on too; an attempt from another thread
+is refused with `ERR_THREAD` rather than raced.
+
+## Decisions
+
+### 1. One family per lookup
+
+A lookup asks for IPv4 or for IPv6, never for both. A dialer racing the two
+families (RFC 8305, "Happy Eyeballs") wants the IPv6 answer the moment it is
+known and the IPv4 answer separately, and a single combined `getaddrinfo` call
+returns nothing until it has both. A caller that wants both starts two
+lookups, which also lets it cancel one when the other has already connected.
+
+The flag `AI_ADDRCONFIG` is not set. It makes the answer depend on which
+interfaces happen to be up when the call is made, which is a policy for the
+dialer to apply, and a lookup that asked for one family has already said what
+it wants.
+
+### 2. Threads of its own, started on demand and never kept
+
+`getaddrinfo` cannot be interrupted. A canceled lookup therefore leaves a
+thread in the system's call until the call returns, and nothing can be allowed
+to wait for that thread: not the cancel, not the resolver's teardown, not the
+loop's. So the threads are the platform's own, created detached (`pthread`
+with `PTHREAD_CREATE_DETACHED`, or `CreateThread` with its handle closed at
+once), and are never joined.
+
+The offload pool (`pool.h`) was not used, because its teardown joins its
+workers by design, which is the wait this module must not have. `thread.h` was
+not used either: it keeps a record of every thread for joining, and a thread
+that is never joined leaves that record behind.
+
+A thread starts when a lookup is queued and every running thread is busy, up
+to the cap. It takes lookups from the queue until the queue is empty and then
+ends, so an idle resolver holds no threads, and destroying one has no thread
+to stop.
+
+### 3. The cap counts what is in the system's call
+
+`max_running` bounds the threads in the system's resolver at once, and a
+canceled lookup's thread counts until its call returns. The cap exists to
+bound the threads blocked on name servers. A canceled lookup's thread is
+still one of those, and a cap that forgot it would let a caller that cancels
+and retries against an unreachable name server start threads without limit.
+Lookups beyond the cap wait in a queue of at most `max_queued`, and a start
+beyond that is refused with `ERR_LIMIT`: work is refused, never dropped
+silently.
+
+### 4. Cancel is final, and never waits
+
+When `gcu_resolver_lookup_cancel()` returns `OK`, the callback will not be
+entered and the record is idle: the caller may free it, free what its
+`user_data` points to, or start it again. That is only possible because the
+lookup's working memory (the name, the answer) belongs to the resolver, not to
+the record. The record and that memory point at each other until the lookup
+ends, and cancel breaks both links under the resolver's lock:
+
+- a lookup still queued is freed on the spot, and never reaches the system;
+- one in the system's call is freed by its thread when the call returns;
+- one whose answer is already posted to the loop is freed when the loop
+  delivers the post, which finds it canceled and calls nothing.
+
+The thread posts the answer while holding the resolver's lock, so a cancel
+either comes before the post (and the thread sees it and drops the answer) or
+after (and the delivery sees it). There is no moment in which both miss it.
+
+### 5. Teardown never waits
+
+`gcu_resolver_destroy()` cancels every pending lookup as above and returns.
+The resolver's memory is reference-counted (the caller's handle, each lookup,
+each thread) and is freed by whichever of them lets go last, which may be a
+thread finishing a system call long after. That is why the allocator must
+outlive the threads. The default allocator lasts for the process, so it
+always does.
+
+A loop must not be destroyed with lookups pending on it, the same rule as for
+its own operations. If one is, the answer has nowhere to go: the thread finds
+the post refused, or the loop cancels the queued post, and either way the
+answer is dropped and its memory freed without touching the loop again.
+
+### 6. Answers are posted, never delivered from the thread
+
+The answer reaches the caller through `gcu_loop_post()`, so the callback runs
+on the loop's thread with the loop's single-thread guarantees, and never from
+inside `gcu_resolver_lookup_start()`, even for a numeric name the system
+answers at once. A callback that may run inside the call that started it is a
+re-entrancy hazard for every caller.
+
+### 7. Names are ASCII; the limits refuse rather than shorten
+
+A name is printable ASCII, at most 253 characters (254 with a trailing dot),
+the longest a DNS name can be in text form. An internationalized name is given
+in its A-label (`xn--`) form. Windows' `GetAddrInfoW` would convert some
+Unicode names itself and POSIX `getaddrinfo` would not, so accepting them would
+make the answer depend on the platform. Converting a name to its A-label form
+is a job for the caller's Unicode library.
+
+An answer with more than `max_addresses` addresses is `ERR_LIMIT`, not the
+first `max_addresses` of them. A silently shortened list is a different answer
+that looks like the right one.
+
+### 8. A query hook, for tables and for tests
+
+`GCU_Resolver_Config.query` replaces the system's resolver with a function of
+the caller's, which runs on the resolver's threads. It serves a fixed table of
+names (a test fixture, a sandbox with no network), and it is how the tests
+control the moment a lookup is "in the system's call", which is the state that
+cancel and teardown have to be shown not to wait on.
+
+## Tests
+
+`test/test-resolver.cpp` covers each of the decisions above: delivery on the
+loop's thread and never inside the start; per-family filtering and the port;
+each failure status; the address limit; cancel of a queued, a running and a
+posted lookup; the cap holding while a canceled call is still running;
+destroy with lookups running and queued, down to the last byte being freed
+after the thread ends; restarting a record and destroying the resolver from a
+callback; the thread checks; argument refusals; and the system's resolver for
+numeric addresses of each family, which need no name server.
+
+`make check-network-defects` builds the library twice with a planted defect,
+and requires the named test to fail each time:
+
+- `GCU_RESOLVER_PLANT_WRONG_THREAD` delivers the answer from the lookup's
+  thread. `AnswersArriveOnTheLoopThreadAndNeverInsideStart` catches it.
+- `GCU_RESOLVER_PLANT_CANCEL_WAITS` makes cancel wait for the system's call.
+  `CancelReturnsWhileTheLookupIsStillInTheSystemCall` catches it.

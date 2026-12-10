@@ -508,3 +508,26 @@ int WSADuplicateSocketW(SOCKET s, DWORD dwProcessId,
     LPWSAPROTOCOL_INFOW lpProtocolInfo);
 #endif
 
+/* --- appended for the resolver (resolver.c) --- */
+#ifndef GHOTI_IO_GCU_WIN32_STUBS_RESOLVER
+#define GHOTI_IO_GCU_WIN32_STUBS_RESOLVER
+#define WSA_NOT_ENOUGH_MEMORY 8L
+#define WSAHOST_NOT_FOUND 11001L
+#define WSATRY_AGAIN 11002L
+#define WSANO_DATA 11004L
+
+typedef struct _GCU_STUB_ADDRINFOW {
+  int ai_flags;
+  int ai_family;
+  int ai_socktype;
+  int ai_protocol;
+  size_t ai_addrlen;
+  LPWSTR ai_canonname;
+  struct sockaddr * ai_addr;
+  struct _GCU_STUB_ADDRINFOW * ai_next;
+} ADDRINFOW, * PADDRINFOW;
+
+int GetAddrInfoW(LPCWSTR pNodeName, LPCWSTR pServiceName,
+    const ADDRINFOW * pHints, PADDRINFOW * ppResult);
+void FreeAddrInfoW(PADDRINFOW pAddrInfo);
+#endif

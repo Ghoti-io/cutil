@@ -106,7 +106,10 @@ record the caller owns, and learn when it completed (`epoll` on Linux, an I/O
 completion port on Windows). Another thread can only post work into a loop,
 and a fiber can wait on an operation and be resumed on its own thread.
 `clock.h` is the monotonic clock the loop's timers run on, in nanoseconds or
-milliseconds, for deadlines a caller keeps itself.
+milliseconds, for deadlines a caller keeps itself. `resolver.h` asks the
+system's resolver for a name's addresses, one family per lookup, on threads of
+its own, and delivers the answer on the loop's thread; a lookup can be
+canceled at once, and neither cancel nor teardown ever waits for one.
 
 **Files.** `file.h` reads a whole file, replaces one atomically, and offers a
 thin handle for files too large to hold. `dir.h` creates, removes and walks
@@ -138,6 +141,7 @@ The long arguments live next to the modules they belong to:
 | [documentation/sequencer.md](documentation/sequencer.md) | The reorder buffer |
 | [documentation/fiber.md](documentation/fiber.md) | Fibers: the switch, guard pages, sanitizer annotations |
 | [documentation/loop.md](documentation/loop.md) | The event loop, sockets and the clock: completion-shaped, caller-owned records, one thread |
+| [documentation/resolver.md](documentation/resolver.md) | Names to addresses without blocking the loop: per-family lookups, cancel that never waits |
 | [documentation/random.md](documentation/random.md) | The random engine and the seeded algorithms |
 
 `make docs` builds the manual from the headers.

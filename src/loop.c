@@ -80,6 +80,7 @@
 #include <ghoti.io/cutil/mutex.h>
 #include <ghoti.io/cutil/socket.h>
 
+#include "loop_internal.h"
 #include "socket_internal.h"
 
 #if !defined(_WIN32) && GCU_LOOP_SUPPORTED
@@ -213,6 +214,10 @@ static bool gcu_loop_is_owner(const GCU_Loop * loop) {
 #else
   return pthread_equal(loop->owner, pthread_self()) != 0;
 #endif
+}
+
+bool gcu_loop_is_owner_(const GCU_Loop * loop) {
+  return loop && gcu_loop_is_owner(loop);
 }
 
 //
@@ -1881,6 +1886,11 @@ GCU_Loop_Result gcu_loop_create(
   GCU_Loop ** out_loop, const GCU_Allocator * allocator) {
   (void)allocator;
   return out_loop ? GCU_LOOP_ERR_UNSUPPORTED : GCU_LOOP_ERR_INVALID;
+}
+
+bool gcu_loop_is_owner_(const GCU_Loop * loop) {
+  (void)loop;
+  return false;
 }
 
 GCU_Loop_Result gcu_loop_destroy(GCU_Loop * loop) {
