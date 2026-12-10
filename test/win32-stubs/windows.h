@@ -463,3 +463,48 @@ BOOL AcceptEx(SOCKET sListenSocket, SOCKET sAcceptSocket, PVOID lpOutputBuffer,
     LPOVERLAPPED lpOverlapped);
 
 #endif
+
+/* --- appended for socket adoption (socket.c) ---
+ * uint32_t where Windows has a DWORD: socket.c asserts the real size fits
+ * GCU_SOCKET_SHARED_MAX, and the stub DWORD (a long) is wider. */
+#ifndef GHOTI_IO_GCU_WIN32_STUBS_ADOPT
+#define GHOTI_IO_GCU_WIN32_STUBS_ADOPT
+#define SO_ACCEPTCONN 0x0002
+#define SO_PROTOCOL_INFOW 0x2005
+#define FROM_PROTOCOL_INFO (-1)
+#define WSAENOTSOCK 10038L
+#define MAX_PROTOCOL_CHAIN 7
+#define WSAPROTOCOL_LEN 255
+
+typedef struct _GCU_STUB_WSAPROTOCOLCHAIN {
+  int ChainLen;
+  uint32_t ChainEntries[MAX_PROTOCOL_CHAIN];
+} WSAPROTOCOLCHAIN;
+
+typedef struct _GCU_STUB_WSAPROTOCOL_INFOW {
+  uint32_t dwServiceFlags1;
+  uint32_t dwServiceFlags2;
+  uint32_t dwServiceFlags3;
+  uint32_t dwServiceFlags4;
+  uint32_t dwProviderFlags;
+  GUID ProviderId;
+  uint32_t dwCatalogEntryId;
+  WSAPROTOCOLCHAIN ProtocolChain;
+  int iVersion;
+  int iAddressFamily;
+  int iMaxSockAddr;
+  int iMinSockAddr;
+  int iSocketType;
+  int iProtocol;
+  int iProtocolMaxOffset;
+  int iNetworkByteOrder;
+  int iSecurityScheme;
+  uint32_t dwMessageSize;
+  uint32_t dwProviderReserved;
+  WCHAR szProtocol[WSAPROTOCOL_LEN + 1];
+} WSAPROTOCOL_INFOW, * LPWSAPROTOCOL_INFOW;
+
+int WSADuplicateSocketW(SOCKET s, DWORD dwProcessId,
+    LPWSAPROTOCOL_INFOW lpProtocolInfo);
+#endif
+

@@ -40,6 +40,21 @@
  * `WSAStartup`: it runs once, the first time a socket or address is created,
  * and is never undone.
  *
+ * ## Sockets the library did not make
+ *
+ * gcu_socket_adopt() takes a descriptor (a `SOCKET` on Windows) that this
+ * process received rather than created: a listener inherited from a service
+ * manager such as systemd's socket activation, or one passed across an `exec`
+ * by the previous version of a program restarting itself.  It checks that the
+ * handle is an open IPv4 or IPv6 socket of the kind the caller expects --
+ * listening or not, stream or datagram -- and refuses anything else, because
+ * a handle that is not what it was taken for fails later, far from the cause.
+ * The adopted socket is made non-blocking and not inherited by children, as
+ * a created one is.  gcu_socket_native() and gcu_socket_set_inheritable()
+ * are the giving side on POSIX.  On Windows a socket is given to another
+ * process through `WSADuplicateSocketW` (gcu_socket_share()) and taken there
+ * with gcu_socket_adopt_shared().
+ *
  * ## Errors
  *
  * A call that fails because the operating system refused returns
@@ -167,10 +182,56 @@ typedef struct GCU_Socket_Address {
 } GCU_Socket_Address;
 
 /**
- * A socket.  Opaque.  Created by gcu_socket_create() or delivered by an
- * accept completion, and released by gcu_socket_close().
+ * A socket.  Opaque.  Created by gcu_socket_create(), adopted by
+ * gcu_socket_adopt() or gcu_socket_adopt_shared(), or delivered by an accept
+ * completion, and released by gcu_socket_close().
  */
 typedef struct GCU_Socket GCU_Socket;
+
+#if defined(_WIN32) || defined(DOXYGEN)
+/**
+ * The operating system's handle for a socket: a `SOCKET` on Windows, a file
+ * descriptor elsewhere.
+ */
+typedef uintptr_t GCU_Socket_Native;
+
+/** A ::GCU_Socket_Native that names no socket (`INVALID_SOCKET`, or -1). */
+#define GCU_SOCKET_NATIVE_INVALID (~(GCU_Socket_Native)0)
+#else
+typedef int GCU_Socket_Native;
+#define GCU_SOCKET_NATIVE_INVALID (-1)
+#endif
+
+/**
+ * What gcu_socket_adopt() requires the handle to be.  It is refused when the
+ * socket is anything else.
+ */
+typedef enum GCU_Socket_Adopt_As {
+  GCU_SOCKET_ADOPT_LISTENER = 1, ///< A stream socket that is listening.
+  GCU_SOCKET_ADOPT_STREAM = 2,   ///< A stream socket that is not listening
+                                 ///<   (connected, or not yet).
+  GCU_SOCKET_ADOPT_DATAGRAM = 3, ///< A datagram socket.
+} GCU_Socket_Adopt_As;
+
+/**
+ * The bytes needed to open, in another process, a socket that
+ * gcu_socket_share() gave to that process: on Windows a
+ * `WSAPROTOCOL_INFOW`, which fits in #GCU_SOCKET_SHARED_MAX.  Plain data; the
+ * caller carries it to the other process by any means (a pipe, a file, the
+ * command line encoded as text) and passes it to gcu_socket_adopt_shared()
+ * there.
+ */
+#define GCU_SOCKET_SHARED_MAX 640
+
+/**
+ * See #GCU_SOCKET_SHARED_MAX.  `size` is `sizeof(GCU_Socket_Shared)`, set by
+ * gcu_socket_share(), so that a later layout can be told from this one.
+ */
+typedef struct GCU_Socket_Shared {
+  size_t size;                          ///< `sizeof(GCU_Socket_Shared)`.
+  size_t length;                        ///< Bytes of `bytes` in use.
+  uint8_t bytes[GCU_SOCKET_SHARED_MAX]; ///< The platform's description.
+} GCU_Socket_Shared;
 
 /**
  * Build an IPv4 address.
@@ -262,6 +323,124 @@ GCU_API GCU_Socket_Result gcu_socket_address_format(
  */
 GCU_API GCU_Socket_Result gcu_socket_create(GCU_Socket ** out_socket,
   GCU_Socket_Family family, GCU_Socket_Type type,
+  const GCU_Allocator * allocator);
+
+/**
+ * Take ownership of a socket this process did not create: an inherited
+ * listener (systemd's `LISTEN_FDS`, a descriptor passed across `exec` for a
+ * restart), or one received any other way.
+ *
+ * The handle is checked before anything is changed: it must be an open
+ * socket, of family IPv4 or IPv6, of the kind @p as names.  A listener must be
+ * listening (`SO_ACCEPTCONN`); ::GCU_SOCKET_ADOPT_STREAM must be a stream
+ * socket that is not.  Then it is made non-blocking and not inherited by
+ * child processes, as gcu_socket_create() makes a socket.  Its other options
+ * are left as they are (an adopted IPv6 socket keeps its `IPV6_V6ONLY`
+ * setting, whatever it is).  The family and type are read from the OS and
+ * reported by gcu_socket_family() and gcu_socket_type().
+ *
+ * On Windows the `SOCKET` must have been created overlapped (as `socket()`
+ * and `WSASocketW` with `WSA_FLAG_OVERLAPPED` create one) for the loop to
+ * drive it; Winsock gives no way to ask, so this is the caller's to know.  A
+ * socket given by another process is taken with gcu_socket_adopt_shared().
+ *
+ * @param out_socket Receives the socket; written only on success.  Release
+ *   it with gcu_socket_close(), which closes the handle.
+ * @param native The handle.  On success it belongs to the socket; on any
+ *   failure it is still the caller's, open, and not closed by this call.
+ * @param as What the handle must be.
+ * @param allocator Allocator for the descriptor, or `NULL` for the default.
+ *   It must outlive the socket.
+ * @return ::GCU_SOCKET_OK; ::GCU_SOCKET_ERR_INVALID for NULL, an unknown
+ *   @p as, ::GCU_SOCKET_NATIVE_INVALID, a handle that is not open or not a
+ *   socket (the OS's code is left in gcu_error_last()), or a socket of the
+ *   wrong type or the wrong listening state; ::GCU_SOCKET_ERR_UNSUPPORTED for
+ *   a socket of another family (a Unix-domain socket, say), which this
+ *   library cannot represent; ::GCU_SOCKET_ERR_OOM; or ::GCU_SOCKET_ERR_OS
+ *   when the OS refused to make it non-blocking or not inherited (the
+ *   handle's flags may then already be partly changed).
+ */
+GCU_API GCU_Socket_Result gcu_socket_adopt(GCU_Socket ** out_socket,
+  GCU_Socket_Native native, GCU_Socket_Adopt_As as,
+  const GCU_Allocator * allocator);
+
+/**
+ * The operating system's handle for a socket, for passing it to another
+ * process or for an option this library does not wrap.
+ *
+ * The socket still owns the handle: do not close it, and do not change its
+ * blocking mode while a loop uses it (see gcu_socket_set_nonblocking()).
+ *
+ * @param socket The socket.
+ * @return The handle, or ::GCU_SOCKET_NATIVE_INVALID for NULL.
+ */
+GCU_API GCU_Socket_Native gcu_socket_native(const GCU_Socket * socket);
+
+/**
+ * Let a child process inherit the socket across `exec`, or stop it.
+ *
+ * Sockets are created and adopted not inherited (`FD_CLOEXEC`).  A program
+ * that restarts itself by executing its new version, and hands over its
+ * listeners, turns this on for each listener just before the `exec`, passes
+ * the numbers gcu_socket_native() reports (in the environment or on the
+ * command line), and the new process adopts them with gcu_socket_adopt().
+ * Turn it on only around the `exec`: while it is on, every child the process
+ * starts, from any thread, inherits the socket.
+ *
+ * Windows has no equivalent this library offers: there, the documented way
+ * to give a socket to another process is `WSADuplicateSocketW`, which
+ * gcu_socket_share() wraps.
+ *
+ * @param socket The socket.
+ * @param inheritable `true` to let children inherit it.
+ * @return ::GCU_SOCKET_OK; ::GCU_SOCKET_ERR_INVALID for NULL;
+ *   ::GCU_SOCKET_ERR_UNSUPPORTED on Windows; or ::GCU_SOCKET_ERR_OS.
+ */
+GCU_API GCU_Socket_Result gcu_socket_set_inheritable(
+  GCU_Socket * socket, bool inheritable);
+
+/**
+ * Describe a socket so that another process can open it (Windows,
+ * `WSADuplicateSocketW`).
+ *
+ * The other process passes the description to gcu_socket_adopt_shared(),
+ * once.  Both processes then hold the same socket; each closes its own.  This
+ * process keeps its socket and may close it as soon as the other has adopted
+ * it.
+ *
+ * @param socket The socket.
+ * @param process_id The process that will adopt it.  This process's own id
+ *   works too, which is how the call is tested.
+ * @param out Receives the description; written only on success.
+ * @return ::GCU_SOCKET_OK; ::GCU_SOCKET_ERR_INVALID for NULL;
+ *   ::GCU_SOCKET_ERR_UNSUPPORTED on every platform but Windows, where a
+ *   descriptor is handed over as itself (gcu_socket_set_inheritable());
+ *   or ::GCU_SOCKET_ERR_OS (an unknown process included).
+ */
+GCU_API GCU_Socket_Result gcu_socket_share(const GCU_Socket * socket,
+  uint32_t process_id, GCU_Socket_Shared * out);
+
+/**
+ * Open, in this process, a socket another process described with
+ * gcu_socket_share(), and adopt it as gcu_socket_adopt() does, with the
+ * same checks.
+ *
+ * The socket is opened overlapped and not inherited by children.  A
+ * description opens one socket only; whatever the result, do not pass it
+ * again.
+ *
+ * @param out_socket Receives the socket; written only on success.
+ * @param shared The description.
+ * @param as What the socket must be.
+ * @param allocator Allocator for the descriptor, or `NULL` for the default.
+ * @return As gcu_socket_adopt(), with ::GCU_SOCKET_ERR_INVALID also for a
+ *   description whose `size` or `length` is wrong; on any failure after the
+ *   socket was opened it is closed.  ::GCU_SOCKET_ERR_UNSUPPORTED on every
+ *   platform but Windows.  ::GCU_SOCKET_ERR_OS when the OS refused to open
+ *   it.
+ */
+GCU_API GCU_Socket_Result gcu_socket_adopt_shared(GCU_Socket ** out_socket,
+  const GCU_Socket_Shared * shared, GCU_Socket_Adopt_As as,
   const GCU_Allocator * allocator);
 
 /**

@@ -25,8 +25,7 @@ gcu_loop_run(loop);                        /* on_read runs here, on this thread 
 
 It is the mechanism and nothing else.  Which fiber runs next, how requests are
 shared out between tenants and how long one may take are policy, and belong to
-the scheduler that builds on this (the Defiant spine's AD-9).  The loop keeps
-no run queue of fibers.
+the scheduler that builds on this.  The loop keeps no run queue of fibers.
 
 ## 2. The decisions
 
@@ -59,8 +58,7 @@ being a sentence in a manual:
 
 **Cancelling does not end that earlier.**  `gcu_loop_cancel()` returns at once
 and the loop reports `GCU_LOOP_CANCELLED` through the completion, never
-sooner.  The reason is the one the spine gives in AD-9: a buffer freed because
-a cancel was *asked for* is a buffer freed under an operation the OS may still
+sooner.  The reason: a buffer freed because a cancel was *asked for* is a buffer freed under an operation the OS may still
 be writing to.  On Linux the cancel removes the operation from its socket's
 queue before the completion is decided, so nothing reads into the buffer
 afterwards; on Windows `CancelIoEx` asks the OS to let go and the completion
@@ -214,6 +212,62 @@ destroy frees nothing (the OS may still write into a caller's buffer) and
 returns `GCU_LOOP_ERR_STATE`: the loop stays valid, what was delivered stays
 delivered, and destroy can be called again.
 
+### 2.9 Sockets the library did not make
+
+A server that restarts without dropping connections, or that a service
+manager starts on demand, is handed listening sockets it did not create:
+systemd passes them as descriptors 3 and up (`LISTEN_FDS`), and a program that
+upgrades itself by executing its new version passes its own across the
+`exec`.  `gcu_socket_adopt()` takes such a handle.  Reading the environment
+variables is the caller's business; what the library owns is the handle.
+
+**The handle is checked before anything about it is changed.**  It must be an
+open socket (`SO_TYPE` answers), of family IPv4 or IPv6, of the type asked
+for, and listening exactly when a listener was asked for (`SO_ACCEPTCONN`).
+A handle that is none of those is refused with `GCU_SOCKET_ERR_INVALID`, and
+a socket of another family (a Unix-domain socket, which a service manager can
+pass just as well) with `GCU_SOCKET_ERR_UNSUPPORTED`, since this library has
+no address for it; the caller can tell the two apart.  The reason for being
+strict is where the failure would otherwise show: a bound socket that is not
+listening adopts cleanly and fails only at the first accept, inside the loop,
+far from whoever misconfigured it.  The family is read with `SO_DOMAIN` where
+the OS has it and from `getsockname()` otherwise.  On Windows both come from
+`SO_PROTOCOL_INFOW`, because `getsockname()` there fails on a socket that is
+not bound.
+
+**A refused handle is still the caller's, and still open.**  A program walking
+the descriptors a service manager passed decides itself what to do with one
+it cannot use; closing it from inside a check would take that decision away.
+Only success transfers it, and from then `gcu_socket_close()` closes it.  The
+memory is allocated before any flag is changed, so running out of it changes
+nothing either.
+
+Once accepted it is made what a created socket is: non-blocking, and not
+inherited by children.  Nothing else is touched.  In particular an adopted
+IPv6 socket keeps its `IPV6_V6ONLY` setting: whoever made it bound it under
+that setting, and turning it on afterwards would not unbind the IPv4 half
+anyway.  Whether it is bound (which the Windows `ConnectEx` path needs to
+know) is read from the socket.
+
+The giving side, on POSIX: `gcu_socket_native()` reports the descriptor and
+`gcu_socket_set_inheritable()` clears close-on-exec for the moment of the
+`exec`; while it is clear, any child any thread starts inherits the socket,
+so it is cleared only around the `exec`.  On Windows the documented way to
+give a socket to another process is `WSADuplicateSocketW`, whose description
+the other process opens with `WSASocketW`.  `gcu_socket_share()` and
+`gcu_socket_adopt_shared()` are those two, the second opening the socket
+overlapped (the loop's completion port needs it) and not inherited, then
+running the same checks; a description opens one socket, and a refused one is
+closed, since this process made it.  `gcu_socket_set_inheritable()` is
+`GCU_SOCKET_ERR_UNSUPPORTED` on Windows rather than a second, less reliable
+route.  A `SOCKET` passed to `gcu_socket_adopt()` on Windows must have been
+created overlapped, which Winsock gives no way to ask; `socket()` creates one
+so.
+
+`make check-network-defects` builds the library with the listening check
+taken out, and requires the test that offers a bound, unlistening socket as a
+listener to fail.
+
 ## 3. The Linux arm
 
 `epoll` with level-triggered registration, dropped whenever both of a
@@ -266,5 +320,4 @@ ordered by start.  `make check-network-defects` does the same for the clock:
 a build whose seconds are scaled by a million instead of a billion falls back
 at every second boundary, and the test that reads across one must fail.
 `suite/tools/xwin/loop.sh` and `suite/tools/xarch/loop.sh` plant the
-same defects against the Windows arm and the aarch64 build.  The measurements
-and what was found are in `notes/cutil/event-loop.md`.
+same defects against the Windows arm and the aarch64 build.

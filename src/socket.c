@@ -28,6 +28,12 @@
  *
  * Sockets over BSD sockets and Winsock.  See socket.h for the contract and
  * `documentation/loop.md` for the reasoning.
+ *
+ * ## Planted defect
+ *
+ * `GCU_SOCKET_PLANT_ADOPT_ANY_LISTENER` compiles one deliberate defect into
+ * adoption, for `make check-network-defects`: a stream socket that is not
+ * listening is accepted as a listener.  No ordinary build defines it.
  */
 
 #include <stdio.h>
@@ -333,7 +339,7 @@ GCU_Socket_Result gcu_socket_allocate_(GCU_Socket ** out,
   return GCU_SOCKET_OK;
 }
 
-GCU_Socket_Result gcu_socket_adopt_(GCU_Socket ** out,
+GCU_Socket_Result gcu_socket_wrap_(GCU_Socket ** out,
   const GCU_Allocator * allocator, GCU_Socket_Family family,
   GCU_Socket_Type type, uintptr_t native) {
   GCU_Socket * socket = NULL;
@@ -426,12 +432,319 @@ GCU_Socket_Result gcu_socket_create(GCU_Socket ** out_socket,
 
   GCU_Socket * made = NULL;
   GCU_Socket_Result result =
-    gcu_socket_adopt_(&made, allocator, family, type, handle);
+    gcu_socket_wrap_(&made, allocator, family, type, handle);
   if (result != GCU_SOCKET_OK) {
     return result;
   }
   *out_socket = made;
   return GCU_SOCKET_OK;
+}
+
+//
+// Adoption: a handle this process received rather than created.
+//
+
+/**
+ * What the OS says the handle is.  Every field is read before anything about
+ * the handle is changed.
+ */
+typedef struct {
+  GCU_Socket_Family family;
+  GCU_Socket_Type type;
+  bool listening;
+  bool bound;
+} GCU_Socket_Probe;
+
+/**
+ * Ask the OS what @p native is, and check it against @p as.  Changes
+ * nothing.
+ */
+static GCU_Socket_Result gcu_socket_probe(uintptr_t native,
+  GCU_Socket_Adopt_As as, GCU_Socket_Probe * out) {
+  memset(out, 0, sizeof(*out));
+#ifdef _WIN32
+  SOCKET handle = (SOCKET)native;
+  WSAPROTOCOL_INFOW info;
+  int length = (int)sizeof(info);
+  if (getsockopt(handle, SOL_SOCKET, SO_PROTOCOL_INFOW, (char *)&info,
+        &length) == SOCKET_ERROR) {
+    // WSAENOTSOCK: not a socket, or not open.  The code stays readable.
+    return GCU_SOCKET_ERR_INVALID;
+  }
+  int af = info.iAddressFamily;
+  int kind = info.iSocketType;
+#else
+  int fd = (int)native;
+  int kind = 0;
+  gcu_socklen_t length = sizeof(kind);
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &kind, &length) < 0) {
+    // EBADF or ENOTSOCK: not open, or not a socket.  errno stays readable.
+    return GCU_SOCKET_ERR_INVALID;
+  }
+  int af = AF_UNSPEC;
+#ifdef SO_DOMAIN
+  length = sizeof(af);
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &af, &length) < 0) {
+    af = AF_UNSPEC;
+  }
+#endif
+  if (af == AF_UNSPEC) {
+    struct sockaddr_storage storage;
+    gcu_socklen_t size = sizeof(storage);
+    memset(&storage, 0, sizeof(storage));
+    if (getsockname(fd, (struct sockaddr *)&storage, &size) < 0) {
+      return GCU_SOCKET_ERR_INVALID;
+    }
+    af = storage.ss_family;
+  }
+#endif
+  // The type first: asked for a listener and handed a datagram socket, the
+  // caller is told the handle is wrong, not that its family is unsupported.
+  if (kind == SOCK_STREAM) {
+    out->type = GCU_SOCKET_STREAM;
+  }
+  else if (kind == SOCK_DGRAM) {
+    out->type = GCU_SOCKET_DATAGRAM;
+  }
+  else {
+    return GCU_SOCKET_ERR_INVALID;
+  }
+  if ((as == GCU_SOCKET_ADOPT_DATAGRAM) != (out->type == GCU_SOCKET_DATAGRAM)) {
+    return GCU_SOCKET_ERR_INVALID;
+  }
+  if (af == AF_INET) {
+    out->family = GCU_SOCKET_IPV4;
+  }
+  else if (af == AF_INET6) {
+    out->family = GCU_SOCKET_IPV6;
+  }
+  else {
+    return GCU_SOCKET_ERR_UNSUPPORTED;
+  }
+
+  if (out->type == GCU_SOCKET_STREAM) {
+    int accepting = 0;
+#ifdef _WIN32
+    int size = (int)sizeof(accepting);
+    if (getsockopt(handle, SOL_SOCKET, SO_ACCEPTCONN, (char *)&accepting,
+          &size) == SOCKET_ERROR) {
+      return GCU_SOCKET_ERR_INVALID;
+    }
+#else
+    gcu_socklen_t size = sizeof(accepting);
+    if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &size) < 0) {
+      return GCU_SOCKET_ERR_INVALID;
+    }
+#endif
+    out->listening = accepting != 0;
+#ifndef GCU_SOCKET_PLANT_ADOPT_ANY_LISTENER
+    if (out->listening != (as == GCU_SOCKET_ADOPT_LISTENER)) {
+      return GCU_SOCKET_ERR_INVALID;
+    }
+#else
+    // The planted defect: a stream socket that is not listening is taken as
+    // a listener, and an accept on it fails only when the loop tries one.
+    if (out->listening && as != GCU_SOCKET_ADOPT_LISTENER) {
+      return GCU_SOCKET_ERR_INVALID;
+    }
+#endif
+  }
+
+  // Bound, explicitly or by a connect or listen: the loop binds a socket
+  // that is not before a Windows ConnectEx, and must not bind one twice.
+  struct sockaddr_storage local;
+  gcu_socklen_t local_length = sizeof(local);
+  memset(&local, 0, sizeof(local));
+  GCU_Socket_Address address;
+#ifdef _WIN32
+  bool named = getsockname(handle, (struct sockaddr *)&local, &local_length)
+    != SOCKET_ERROR;
+#else
+  bool named = getsockname(fd, (struct sockaddr *)&local, &local_length) == 0;
+#endif
+  out->bound = out->listening || (named
+    && gcu_socket_address_from_native_(&local, (int)local_length, &address)
+    && address.port != 0);
+  return GCU_SOCKET_OK;
+}
+
+/**
+ * Make an adopted handle what a created one is: non-blocking, and not
+ * inherited by children.
+ */
+static GCU_Socket_Result gcu_socket_conform(uintptr_t native) {
+#ifdef _WIN32
+  SOCKET handle = (SOCKET)native;
+  if (!SetHandleInformation((HANDLE)handle, HANDLE_FLAG_INHERIT, 0)) {
+    return GCU_SOCKET_ERR_OS;
+  }
+  u_long on = 1;
+  if (ioctlsocket(handle, FIONBIO, &on) == SOCKET_ERROR) {
+    return GCU_SOCKET_ERR_OS;
+  }
+#else
+  int fd = (int)native;
+  int fd_flags = fcntl(fd, F_GETFD, 0);
+  if (fd_flags < 0 || fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) < 0) {
+    return GCU_SOCKET_ERR_OS;
+  }
+  int status_flags = fcntl(fd, F_GETFL, 0);
+  if (status_flags < 0
+      || fcntl(fd, F_SETFL, status_flags | O_NONBLOCK) < 0) {
+    return GCU_SOCKET_ERR_OS;
+  }
+#endif
+  return GCU_SOCKET_OK;
+}
+
+/**
+ * gcu_socket_adopt() once the handle is known to be a handle: probe, conform
+ * and wrap.  Never closes @p native.
+ */
+static GCU_Socket_Result gcu_socket_adopt_native(GCU_Socket ** out_socket,
+  uintptr_t native, GCU_Socket_Adopt_As as, const GCU_Allocator * allocator) {
+  GCU_Socket_Probe probe;
+  GCU_Socket_Result result = gcu_socket_probe(native, as, &probe);
+  if (result != GCU_SOCKET_OK) {
+    return result;
+  }
+  // The memory before the flags, so that running out of it changes nothing.
+  GCU_Socket * socket = NULL;
+  result = gcu_socket_allocate_(&socket, allocator, probe.family, probe.type);
+  if (result != GCU_SOCKET_OK) {
+    return result;
+  }
+  result = gcu_socket_conform(native);
+  if (result != GCU_SOCKET_OK) {
+    int saved = gcu_socket_save_error();
+    gcu_socket_free_(socket);
+    gcu_socket_restore_error(saved);
+    return result;
+  }
+#ifdef _WIN32
+  socket->handle = native;
+#else
+  socket->fd = (int)native;
+#endif
+  socket->bound = probe.bound;
+  *out_socket = socket;
+  return GCU_SOCKET_OK;
+}
+
+static bool gcu_socket_adopt_as_valid(GCU_Socket_Adopt_As as) {
+  return as == GCU_SOCKET_ADOPT_LISTENER || as == GCU_SOCKET_ADOPT_STREAM
+    || as == GCU_SOCKET_ADOPT_DATAGRAM;
+}
+
+GCU_Socket_Result gcu_socket_adopt(GCU_Socket ** out_socket,
+  GCU_Socket_Native native, GCU_Socket_Adopt_As as,
+  const GCU_Allocator * allocator) {
+  if (!out_socket || !gcu_socket_adopt_as_valid(as)
+      || native == GCU_SOCKET_NATIVE_INVALID) {
+    return GCU_SOCKET_ERR_INVALID;
+  }
+#ifndef _WIN32
+  if (native < 0) {
+    return GCU_SOCKET_ERR_INVALID;
+  }
+#endif
+  gcu_socket_startup_();
+  return gcu_socket_adopt_native(out_socket, (uintptr_t)native, as,
+    allocator);
+}
+
+GCU_Socket_Native gcu_socket_native(const GCU_Socket * socket) {
+  if (!socket) {
+    return GCU_SOCKET_NATIVE_INVALID;
+  }
+#ifdef _WIN32
+  return (GCU_Socket_Native)socket->handle;
+#else
+  return socket->fd;
+#endif
+}
+
+GCU_Socket_Result gcu_socket_set_inheritable(
+  GCU_Socket * socket, bool inheritable) {
+  if (!socket) {
+    return GCU_SOCKET_ERR_INVALID;
+  }
+#ifdef _WIN32
+  (void)inheritable;
+  return GCU_SOCKET_ERR_UNSUPPORTED;
+#else
+  int flags = fcntl(socket->fd, F_GETFD, 0);
+  if (flags < 0
+      || fcntl(socket->fd, F_SETFD,
+           inheritable ? (flags & ~FD_CLOEXEC) : (flags | FD_CLOEXEC)) < 0) {
+    return GCU_SOCKET_ERR_OS;
+  }
+  return GCU_SOCKET_OK;
+#endif
+}
+
+#ifdef _WIN32
+// The description is a WSAPROTOCOL_INFOW, which must fit the public buffer.
+_Static_assert(sizeof(WSAPROTOCOL_INFOW) <= GCU_SOCKET_SHARED_MAX,
+  "GCU_SOCKET_SHARED_MAX is too small for WSAPROTOCOL_INFOW");
+#endif
+
+GCU_Socket_Result gcu_socket_share(const GCU_Socket * socket,
+  uint32_t process_id, GCU_Socket_Shared * out) {
+  if (!socket || !out) {
+    return GCU_SOCKET_ERR_INVALID;
+  }
+#ifdef _WIN32
+  WSAPROTOCOL_INFOW info;
+  memset(&info, 0, sizeof(info));
+  if (WSADuplicateSocketW(GCU_NATIVE(socket), (DWORD)process_id, &info)
+      == SOCKET_ERROR) {
+    return GCU_SOCKET_ERR_OS;
+  }
+  memset(out, 0, sizeof(*out));
+  out->size = sizeof(*out);
+  out->length = sizeof(info);
+  memcpy(out->bytes, &info, sizeof(info));
+  return GCU_SOCKET_OK;
+#else
+  (void)process_id;
+  return GCU_SOCKET_ERR_UNSUPPORTED;
+#endif
+}
+
+GCU_Socket_Result gcu_socket_adopt_shared(GCU_Socket ** out_socket,
+  const GCU_Socket_Shared * shared, GCU_Socket_Adopt_As as,
+  const GCU_Allocator * allocator) {
+  if (!out_socket || !shared || !gcu_socket_adopt_as_valid(as)) {
+    return GCU_SOCKET_ERR_INVALID;
+  }
+#ifdef _WIN32
+  if (shared->size < sizeof(*shared)
+      || shared->length != sizeof(WSAPROTOCOL_INFOW)) {
+    return GCU_SOCKET_ERR_INVALID;
+  }
+  gcu_socket_startup_();
+  WSAPROTOCOL_INFOW info;
+  memcpy(&info, shared->bytes, sizeof(info));
+  SOCKET handle = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
+    FROM_PROTOCOL_INFO, &info, 0,
+    WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+  if (handle == INVALID_SOCKET) {
+    return GCU_SOCKET_ERR_OS;
+  }
+  GCU_Socket_Result result =
+    gcu_socket_adopt_native(out_socket, (uintptr_t)handle, as, allocator);
+  if (result != GCU_SOCKET_OK) {
+    // This socket is ours, opened above, so a refusal closes it.
+    int saved = gcu_socket_save_error();
+    closesocket(handle);
+    gcu_socket_restore_error(saved);
+  }
+  return result;
+#else
+  (void)allocator;
+  return GCU_SOCKET_ERR_UNSUPPORTED;
+#endif
 }
 
 GCU_Socket_Result gcu_socket_bind(

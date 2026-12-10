@@ -56,6 +56,10 @@
 #endif
 #endif
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #ifndef _WIN32
 #include <csignal>
 #include <malloc.h>
@@ -543,6 +547,56 @@ TEST_F(LoopNet, AnAcceptCompletionCarriesThePeerAddress) {
   EXPECT_EQ(clientLocal.port, accepted.r.peer.port);
   EXPECT_EQ(0, memcmp(accepted.r.peer.bytes, clientLocal.bytes, 4));
   EXPECT_EQ(sizeof(GCU_Socket_Address), accepted.r.peer.size);
+}
+
+TEST_F(LoopNet, AnAdoptedListenerAcceptsAndItsConnectionCarriesData) {
+  // A listener this process did not create, as a restart or a service
+  // manager hands one over: a second handle on a listening socket, adopted,
+  // with the original closed.  POSIX duplicates the descriptor; Windows has
+  // the socket described and opened again, its documented way.
+  GCU_Socket * original = nullptr;
+  ASSERT_EQ(GCU_SOCKET_OK,
+    gcu_socket_create(&original, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM, nullptr));
+  GCU_Socket_Address any;
+  gcu_socket_address_loopback(&any, GCU_SOCKET_IPV4, 0);
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_bind(original, &any));
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_listen(original, 4));
+  Conn c;
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_local_address(original, &c.address));
+#ifdef _WIN32
+  GCU_Socket_Shared shared;
+  ASSERT_EQ(GCU_SOCKET_OK,
+    gcu_socket_share(original, (uint32_t)GetCurrentProcessId(), &shared));
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_adopt_shared(
+    &c.listener, &shared, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+#else
+  int copy = dup(gcu_socket_native(original));
+  ASSERT_GE(copy, 0);
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_adopt(
+    &c.listener, copy, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+#endif
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_close(original));
+
+  ASSERT_EQ(GCU_SOCKET_OK,
+    gcu_socket_create(&c.client, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM, nullptr));
+  Rec accepted, connected;
+  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_accept(loop, &accepted.op, c.listener));
+  ASSERT_EQ(GCU_LOOP_OK,
+    gcu_loop_connect(loop, &connected.op, c.client, &c.address));
+  ASSERT_TRUE(pump([&] { return accepted.calls && connected.calls; }));
+  ASSERT_EQ(GCU_LOOP_OK, accepted.r.status);
+  ASSERT_EQ(GCU_LOOP_OK, connected.r.status);
+  c.server = accepted.r.accepted;
+
+  const char hello[] = "adopted";
+  ASSERT_NO_FATAL_FAILURE(writeAll(c.client, hello, sizeof(hello)));
+  char got[sizeof(hello)] = {0};
+  Rec r;
+  ASSERT_EQ(GCU_LOOP_OK, gcu_loop_read(loop, &r.op, c.server, got, sizeof(got)));
+  ASSERT_TRUE(pump([&] { return r.calls; }));
+  ASSERT_EQ(GCU_LOOP_OK, r.r.status);
+  ASSERT_EQ(sizeof(hello), r.r.bytes);
+  EXPECT_STREQ(hello, got);
 }
 
 TEST_F(LoopNet, IPv6EchoWorksWhenLoopbackIsAvailable) {

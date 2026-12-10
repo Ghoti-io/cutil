@@ -1674,13 +1674,17 @@ endif
 #   clock-backwards   the clock's seconds are scaled by a million, not a
 #                     billion, so the reading falls back at every second
 #                     boundary: the test that reads across one must fail.
+#   adopt-any-listener  adoption takes a stream socket that is not listening
+#                     as a listener: the test that offers a bound, unlistening
+#                     socket as one must fail.
 #
 # Each entry of NETWORK_PLANTS is name:source:MACRO; the arms below name the
 # test and what its failure looks like.  test/check-loop-defects.sh is the
 # arm, shared with the loop gate.  Linux only, as the loop gate is.
 # ---------------------------------------------------------------------------
 
-NETWORK_PLANTS := clock-backwards:clock:GCU_CLOCK_PLANT_BACKWARDS
+NETWORK_PLANTS := clock-backwards:clock:GCU_CLOCK_PLANT_BACKWARDS \
+	adopt-any-listener:socket:GCU_SOCKET_PLANT_ADOPT_ANY_LISTENER
 
 define NETWORK_PLANT_RULE
 $(APP_DIR)/plant-net-$(1)/$(2).o: src/$(2).c $(FLAGS_STAMP) \
@@ -1706,7 +1710,7 @@ NETWORK_PLANT_LIBS := $(foreach p,$(NETWORK_PLANTS),$(APP_DIR)/plant-net-$(word 
 check-network-defects: ## Plant each way the clock, resolver and socket adoption can be wrong and require the tests to notice
 ifeq ($(OS_NAME), Linux)
 check-network-defects: $(APP_DIR)/$(TARGET) $(APP_DIR)/test-clock$(EXE_EXTENSION) \
-		$(NETWORK_PLANT_LIBS)
+		$(APP_DIR)/test-socket$(EXE_EXTENSION) $(NETWORK_PLANT_LIBS)
 endif
 check-network-defects:
 	@printf "\n### Planting each clock, resolver and adoption defect; the tests must report it ###\n"
@@ -1718,6 +1722,10 @@ else
 		$(APP_DIR)/test-clock "$(APP_DIR)" "$(APP_DIR)/plant-net-clock-backwards" \
 		'FAILED +\] ClockTest\.NeverMovesBackwardsAcrossSecondBoundaries' \
 		LD_PRELOAD= GTEST_FILTER='ClockTest.NeverMovesBackwardsAcrossSecondBoundaries'; \
+	sh test/check-loop-defects.sh "adopt-any-listener (no listening check)" \
+		$(APP_DIR)/test-socket "$(APP_DIR)" "$(APP_DIR)/plant-net-adopt-any-listener" \
+		'FAILED +\] SocketTest\.AdoptRefusesASocketThatIsNotListeningAsAListener' \
+		LD_PRELOAD= GTEST_FILTER='SocketTest.AdoptRefusesASocketThatIsNotListeningAsAListener'; \
 	printf "\033[0;32mEvery planted network defect was caught.\033[0m\n"
 endif
 

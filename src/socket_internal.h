@@ -79,8 +79,10 @@ GCU_Socket_Result gcu_socket_allocate_(GCU_Socket ** out,
   GCU_Socket_Type type);
 
 /**
- * Wrap a native handle in a socket the caller will own.  The handle is
- * adopted: freed with the socket, and closed on failure.
+ * Wrap a native handle this library just made in a socket the caller will
+ * own.  The handle is taken: freed with the socket, and closed on failure.
+ * (gcu_socket_adopt() is the public call for a handle the library did not
+ * make, and checks it first; it never closes the caller's handle.)
  *
  * @param out Receives the socket.
  * @param allocator The allocator, or NULL.
@@ -89,7 +91,7 @@ GCU_Socket_Result gcu_socket_allocate_(GCU_Socket ** out,
  * @param native The descriptor or SOCKET, already non-blocking.
  * @return ::GCU_SOCKET_OK or ::GCU_SOCKET_ERR_OOM.
  */
-GCU_Socket_Result gcu_socket_adopt_(GCU_Socket ** out,
+GCU_Socket_Result gcu_socket_wrap_(GCU_Socket ** out,
   const GCU_Allocator * allocator, GCU_Socket_Family family,
   GCU_Socket_Type type, uintptr_t native);
 

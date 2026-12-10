@@ -11,9 +11,23 @@
  * Copyright 2026 by Corey Pennycuff
  */
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#endif
+
 #include <gtest/gtest.h>
 #include <ghoti.io/cutil/error.h>
 #include <ghoti.io/cutil/socket.h>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 
 #include "hang-guard.h"
 
@@ -466,6 +480,344 @@ TEST_F(SocketTest, AnAllocationFailureIsAnErrorThatLeaksNothingAndWritesNothing)
   EXPECT_EQ(1, counts.allocs);
   ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_close(s));
   EXPECT_EQ(counts.allocs, counts.frees);
+}
+
+
+//
+// Adoption: sockets this process did not create.
+//
+// The handles here are made with the OS's own calls, not with this library,
+// so that what is adopted is a socket as another program would hand one
+// over: blocking, inheritable, and named only by its number.
+//
+
+/** A socket made outside the library, closed unless it was adopted. */
+struct Raw {
+  GCU_Socket_Native n = GCU_SOCKET_NATIVE_INVALID;
+  ~Raw() { close(); }
+  void close() {
+    if (n != GCU_SOCKET_NATIVE_INVALID) {
+#ifdef _WIN32
+      closesocket((SOCKET)n);
+#else
+      ::close(n);
+#endif
+      n = GCU_SOCKET_NATIVE_INVALID;
+    }
+  }
+  /** Hand the handle to an adopted socket, which closes it from now on. */
+  void release() { n = GCU_SOCKET_NATIVE_INVALID; }
+};
+
+int nativeFamily(GCU_Socket_Family family) {
+  return family == GCU_SOCKET_IPV4 ? AF_INET : AF_INET6;
+}
+
+/** A socket of @p family and @p type, bound to loopback port 0 if asked. */
+void makeRaw(Raw & raw, GCU_Socket_Family family, int type, bool bind_it) {
+  // Winsock must be started; any address call does it.
+  GCU_Socket_Address a;
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_address_loopback(&a, family, 0));
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_address_parse(&a,
+    family == GCU_SOCKET_IPV4 ? "127.0.0.1" : "::1", 0));
+#ifdef _WIN32
+  SOCKET s = WSASocketW(nativeFamily(family), type, 0, NULL, 0,
+    WSA_FLAG_OVERLAPPED);
+  ASSERT_NE(INVALID_SOCKET, s);
+  raw.n = (GCU_Socket_Native)s;
+#else
+  raw.n = ::socket(nativeFamily(family), type, 0);
+  ASSERT_GE(raw.n, 0);
+#endif
+  if (!bind_it) {
+    return;
+  }
+  if (family == GCU_SOCKET_IPV4) {
+    sockaddr_in in;
+    memset(&in, 0, sizeof(in));
+    in.sin_family = AF_INET;
+    memcpy(&in.sin_addr, a.bytes, 4);
+    ASSERT_EQ(0, ::bind(raw.n, (const sockaddr *)&in, sizeof(in)));
+  }
+  else {
+    sockaddr_in6 in6;
+    memset(&in6, 0, sizeof(in6));
+    in6.sin6_family = AF_INET6;
+    memcpy(&in6.sin6_addr, a.bytes, 16);
+    ASSERT_EQ(0, ::bind(raw.n, (const sockaddr *)&in6, sizeof(in6)));
+  }
+}
+
+void makeRawListener(Raw & raw, GCU_Socket_Family family) {
+  ASSERT_NO_FATAL_FAILURE(makeRaw(raw, family, SOCK_STREAM, true));
+  ASSERT_EQ(0, ::listen(raw.n, 8));
+}
+
+/** Whether @p n is still an open socket. */
+bool stillOpen(GCU_Socket_Native n) {
+  int type = 0;
+#ifdef _WIN32
+  int length = (int)sizeof(type);
+  return getsockopt((SOCKET)n, SOL_SOCKET, SO_TYPE, (char *)&type, &length)
+    == 0;
+#else
+  socklen_t length = sizeof(type);
+  return getsockopt(n, SOL_SOCKET, SO_TYPE, &type, &length) == 0;
+#endif
+}
+
+uint16_t rawPort(GCU_Socket_Native n) {
+  sockaddr_storage storage;
+#ifdef _WIN32
+  int length = (int)sizeof(storage);
+  getsockname((SOCKET)n, (sockaddr *)&storage, &length);
+#else
+  socklen_t length = sizeof(storage);
+  getsockname(n, (sockaddr *)&storage, &length);
+#endif
+  return storage.ss_family == AF_INET
+    ? ntohs(((sockaddr_in *)&storage)->sin_port)
+    : ntohs(((sockaddr_in6 *)&storage)->sin6_port);
+}
+
+TEST_F(SocketTest, AdoptTakesAListenerItDidNotMakeAndReadsItsFamilyAndType) {
+  for (GCU_Socket_Family family : {GCU_SOCKET_IPV4, GCU_SOCKET_IPV6}) {
+    if (family == GCU_SOCKET_IPV6 && !ipv6Usable()) {
+      continue;
+    }
+    Raw raw;
+    ASSERT_NO_FATAL_FAILURE(makeRawListener(raw, family));
+    uint16_t port = rawPort(raw.n);
+    Sock adopted;
+    ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_adopt(
+      &adopted.s, raw.n, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+    GCU_Socket_Native n = raw.n;
+    raw.release();
+    EXPECT_EQ(family, gcu_socket_family(adopted.s));
+    EXPECT_EQ(GCU_SOCKET_STREAM, gcu_socket_type(adopted.s));
+    EXPECT_EQ(n, gcu_socket_native(adopted.s));
+    GCU_Socket_Address local;
+    ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_local_address(adopted.s, &local));
+    EXPECT_EQ(port, local.port);
+  }
+  if (!ipv6Usable()) {
+    GTEST_SKIP() << "the IPv4 half ran; ::1 is not available on this host";
+  }
+}
+
+TEST_F(SocketTest, AdoptRefusesASocketThatIsNotListeningAsAListener) {
+  // Bound, so it looks like a listener in every way but the one that counts.
+  Raw raw;
+  ASSERT_NO_FATAL_FAILURE(makeRaw(raw, GCU_SOCKET_IPV4, SOCK_STREAM, true));
+  GCU_Socket * s = reinterpret_cast<GCU_Socket *>(0x1);
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID,
+    gcu_socket_adopt(&s, raw.n, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+  EXPECT_EQ(reinterpret_cast<GCU_Socket *>(0x1), s) << "written on failure";
+  EXPECT_TRUE(stillOpen(raw.n)) << "a refused handle is still the caller's";
+
+  // The same socket is what it is: a stream socket not listening.
+  Sock adopted;
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_adopt(
+    &adopted.s, raw.n, GCU_SOCKET_ADOPT_STREAM, nullptr));
+  raw.release();
+}
+
+TEST_F(SocketTest, AdoptRefusesAListenerAsAStreamSocket) {
+  Raw raw;
+  ASSERT_NO_FATAL_FAILURE(makeRawListener(raw, GCU_SOCKET_IPV4));
+  GCU_Socket * s = nullptr;
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID,
+    gcu_socket_adopt(&s, raw.n, GCU_SOCKET_ADOPT_STREAM, nullptr));
+  EXPECT_EQ(nullptr, s);
+  EXPECT_TRUE(stillOpen(raw.n));
+}
+
+TEST_F(SocketTest, AdoptRefusesTheWrongTypeEitherWay) {
+  Raw datagram;
+  ASSERT_NO_FATAL_FAILURE(makeRaw(datagram, GCU_SOCKET_IPV4, SOCK_DGRAM, true));
+  GCU_Socket * s = nullptr;
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID,
+    gcu_socket_adopt(&s, datagram.n, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID,
+    gcu_socket_adopt(&s, datagram.n, GCU_SOCKET_ADOPT_STREAM, nullptr));
+  EXPECT_TRUE(stillOpen(datagram.n));
+
+  Raw stream;
+  ASSERT_NO_FATAL_FAILURE(makeRaw(stream, GCU_SOCKET_IPV4, SOCK_STREAM, false));
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID,
+    gcu_socket_adopt(&s, stream.n, GCU_SOCKET_ADOPT_DATAGRAM, nullptr));
+  EXPECT_TRUE(stillOpen(stream.n));
+  EXPECT_EQ(nullptr, s);
+
+  Sock adopted;
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_adopt(
+    &adopted.s, datagram.n, GCU_SOCKET_ADOPT_DATAGRAM, nullptr));
+  datagram.release();
+  EXPECT_EQ(GCU_SOCKET_DATAGRAM, gcu_socket_type(adopted.s));
+}
+
+TEST_F(SocketTest, AdoptRefusesBadArguments) {
+  Raw raw;
+  ASSERT_NO_FATAL_FAILURE(makeRawListener(raw, GCU_SOCKET_IPV4));
+  GCU_Socket * s = nullptr;
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID,
+    gcu_socket_adopt(nullptr, raw.n, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID, gcu_socket_adopt(
+    &s, GCU_SOCKET_NATIVE_INVALID, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID,
+    gcu_socket_adopt(&s, raw.n, (GCU_Socket_Adopt_As)0, nullptr));
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID,
+    gcu_socket_adopt(&s, raw.n, (GCU_Socket_Adopt_As)9, nullptr));
+  EXPECT_EQ(nullptr, s);
+  EXPECT_TRUE(stillOpen(raw.n));
+  EXPECT_EQ(GCU_SOCKET_NATIVE_INVALID, gcu_socket_native(nullptr));
+}
+
+TEST_F(SocketTest, AdoptRefusesAHandleThatIsNotAnOpenSocket) {
+  GCU_Socket * s = nullptr;
+#ifdef _WIN32
+  // A number no socket has: Winsock reports WSAENOTSOCK.
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID, gcu_socket_adopt(
+    &s, (GCU_Socket_Native)0x7ffff0, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+#else
+  int fds[2];
+  ASSERT_EQ(0, pipe(fds));
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID,
+    gcu_socket_adopt(&s, fds[0], GCU_SOCKET_ADOPT_STREAM, nullptr));
+  EXPECT_EQ(ENOTSOCK, gcu_error_last());
+  EXPECT_NE(-1, fcntl(fds[0], F_GETFD)) << "the caller's pipe was closed";
+  ::close(fds[0]);
+  ::close(fds[1]);
+  // Closed: the number names nothing now.
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID,
+    gcu_socket_adopt(&s, fds[0], GCU_SOCKET_ADOPT_STREAM, nullptr));
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID,
+    gcu_socket_adopt(&s, -2, GCU_SOCKET_ADOPT_STREAM, nullptr));
+#endif
+  EXPECT_EQ(nullptr, s);
+}
+
+#ifndef _WIN32
+TEST_F(SocketTest, AdoptReportsAUnixDomainSocketAsUnsupported) {
+  // Unix-domain sockets are a family this library has no address for.  The
+  // refusal is UNSUPPORTED, not INVALID, so a caller handed one by a service
+  // manager can say which it was.
+  Raw raw;
+  raw.n = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  ASSERT_GE(raw.n, 0);
+  GCU_Socket * s = nullptr;
+  EXPECT_EQ(GCU_SOCKET_ERR_UNSUPPORTED,
+    gcu_socket_adopt(&s, raw.n, GCU_SOCKET_ADOPT_STREAM, nullptr));
+  EXPECT_EQ(nullptr, s);
+  EXPECT_TRUE(stillOpen(raw.n));
+}
+
+TEST_F(SocketTest, AdoptMakesTheHandleNonBlockingAndNotInherited) {
+  Raw raw;
+  ASSERT_NO_FATAL_FAILURE(makeRawListener(raw, GCU_SOCKET_IPV4));
+  // As a service manager hands one over: blocking, and inherited across exec.
+  ASSERT_EQ(0, fcntl(raw.n, F_GETFL) & O_NONBLOCK);
+  ASSERT_EQ(0, fcntl(raw.n, F_GETFD) & FD_CLOEXEC);
+  Sock adopted;
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_adopt(
+    &adopted.s, raw.n, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+  int n = raw.n;
+  raw.release();
+  EXPECT_NE(0, fcntl(n, F_GETFL) & O_NONBLOCK);
+  EXPECT_NE(0, fcntl(n, F_GETFD) & FD_CLOEXEC);
+}
+
+TEST_F(SocketTest, SetInheritableTurnsCloseOnExecOffAndOn) {
+  Sock s;
+  ASSERT_EQ(GCU_SOCKET_OK,
+    gcu_socket_create(&s.s, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM, nullptr));
+  int n = gcu_socket_native(s.s);
+  ASSERT_GE(n, 0);
+  EXPECT_NE(0, fcntl(n, F_GETFD) & FD_CLOEXEC) << "created inheritable";
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_set_inheritable(s.s, true));
+  EXPECT_EQ(0, fcntl(n, F_GETFD) & FD_CLOEXEC);
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_set_inheritable(s.s, false));
+  EXPECT_NE(0, fcntl(n, F_GETFD) & FD_CLOEXEC);
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID, gcu_socket_set_inheritable(nullptr, true));
+}
+
+TEST_F(SocketTest, ShareIsWindowsOnly) {
+  Sock s;
+  ASSERT_EQ(GCU_SOCKET_OK,
+    gcu_socket_create(&s.s, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM, nullptr));
+  GCU_Socket_Shared shared;
+  EXPECT_EQ(GCU_SOCKET_ERR_UNSUPPORTED, gcu_socket_share(s.s, 1, &shared));
+  memset(&shared, 0, sizeof(shared));
+  shared.size = sizeof(shared);
+  GCU_Socket * out = nullptr;
+  EXPECT_EQ(GCU_SOCKET_ERR_UNSUPPORTED, gcu_socket_adopt_shared(
+    &out, &shared, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+  EXPECT_EQ(nullptr, out);
+}
+#else
+TEST_F(SocketTest, SetInheritableIsRefusedOnWindows) {
+  Sock s;
+  ASSERT_EQ(GCU_SOCKET_OK,
+    gcu_socket_create(&s.s, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM, nullptr));
+  EXPECT_EQ(GCU_SOCKET_ERR_UNSUPPORTED, gcu_socket_set_inheritable(s.s, true));
+}
+
+TEST_F(SocketTest, ASharedListenerOpensAsTheSameSocket) {
+  Sock original;
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_create(
+    &original.s, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM, nullptr));
+  GCU_Socket_Address any;
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_address_loopback(&any, GCU_SOCKET_IPV4, 0));
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_bind(original.s, &any));
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_listen(original.s, 8));
+  GCU_Socket_Address bound;
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_local_address(original.s, &bound));
+
+  GCU_Socket_Shared shared;
+  ASSERT_EQ(GCU_SOCKET_OK,
+    gcu_socket_share(original.s, (uint32_t)GetCurrentProcessId(), &shared));
+  EXPECT_EQ(sizeof(GCU_Socket_Shared), shared.size);
+  Sock copy;
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_adopt_shared(
+    &copy.s, &shared, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+  EXPECT_EQ(GCU_SOCKET_IPV4, gcu_socket_family(copy.s));
+  GCU_Socket_Address local;
+  ASSERT_EQ(GCU_SOCKET_OK, gcu_socket_local_address(copy.s, &local));
+  EXPECT_EQ(bound.port, local.port);
+}
+
+TEST_F(SocketTest, AdoptSharedRefusesAMalformedDescription) {
+  GCU_Socket_Shared shared;
+  memset(&shared, 0, sizeof(shared));
+  GCU_Socket * out = nullptr;
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID, gcu_socket_adopt_shared(
+    &out, &shared, GCU_SOCKET_ADOPT_LISTENER, nullptr)) << "size unset";
+  shared.size = sizeof(shared);
+  shared.length = 3;
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID, gcu_socket_adopt_shared(
+    &out, &shared, GCU_SOCKET_ADOPT_LISTENER, nullptr)) << "length wrong";
+  EXPECT_EQ(GCU_SOCKET_ERR_INVALID, gcu_socket_adopt_shared(
+    &out, nullptr, GCU_SOCKET_ADOPT_LISTENER, nullptr));
+  EXPECT_EQ(nullptr, out);
+}
+#endif
+
+TEST_F(SocketTest, AnAdoptionThatRunsOutOfMemoryLeavesTheHandleTheCallers) {
+  GCU_Allocator alloc = {nullptr, nthMalloc, nthCalloc, nthRealloc, nthFree};
+  NthFails counts{0};
+  alloc.ctx = &counts;
+  Raw raw;
+  ASSERT_NO_FATAL_FAILURE(makeRawListener(raw, GCU_SOCKET_IPV4));
+  GCU_Socket * s = nullptr;
+  EXPECT_EQ(GCU_SOCKET_ERR_OOM,
+    gcu_socket_adopt(&s, raw.n, GCU_SOCKET_ADOPT_LISTENER, &alloc));
+  EXPECT_EQ(nullptr, s);
+  EXPECT_TRUE(stillOpen(raw.n));
+  EXPECT_EQ(counts.allocs, counts.frees);
+#ifndef _WIN32
+  EXPECT_EQ(0, fcntl(raw.n, F_GETFL) & O_NONBLOCK)
+    << "the flags were changed although the adoption failed for memory";
+#endif
 }
 
 } // namespace
