@@ -38,6 +38,13 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <pthread.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 using namespace std;
 using namespace std::chrono;
 
@@ -471,6 +478,122 @@ TEST_F(ResolverTest, ACanceledLookupKeepsItsPlaceUntilItsCallReturns) {
   EXPECT_EQ(0, a.calls.load());
   ASSERT_EQ(GCU_RESOLVER_OK, start(c, "v4.test"));
   ASSERT_TRUE(pump([&] { return c.calls.load() > 0; }));
+}
+
+TEST_F(ResolverTest, ABurstOfStartsIsHeldToThePlacesPlusTheQueue) {
+  // Started back to back, with nothing waited for in between, so the
+  // threads may or may not have taken any yet.  Either way exactly
+  // max_running + max_queued are accepted: a lookup waiting for a thread
+  // that has not started yet still holds a place.
+  ASSERT_NO_FATAL_FAILURE(scripted(2, 3));
+  script.closed = true;
+  Look looks[20];
+  int accepted = 0;
+  int refused = 0;
+  for (Look & l : looks) {
+    GCU_Resolver_Result r = start(l, "both.test");
+    if (r == GCU_RESOLVER_OK) {
+      ++accepted;
+    }
+    else {
+      EXPECT_EQ(GCU_RESOLVER_ERR_LIMIT, r);
+      EXPECT_FALSE(gcu_resolver_lookup_is_pending(&l.lookup));
+      ++refused;
+    }
+  }
+  EXPECT_EQ(5, accepted);
+  EXPECT_EQ(15, refused);
+  script.open();
+  ASSERT_TRUE(pump([&] {
+    int answered = 0;
+    for (Look & l : looks) answered += l.calls.load();
+    return answered == accepted;
+  }));
+}
+
+#ifndef _WIN32
+TEST(ResolverThreads, AQueueIsBoundedWhileAPlaceIsFreeButNoThreadCanStart) {
+  // The burst test above depends on timing: if the held threads take their
+  // lookups before the burst arrives, every place is running and even a
+  // limit that only counts running lookups refuses at the right moment.
+  // Here one place stays free for the whole burst, deterministically:
+  // one thread is held in its call with a cap of two, and no second thread
+  // can start (RLIMIT_NPROC in a forked child).  The free place plus the
+  // queue of three admit exactly four.  Root is exempt from the limit.
+  if (geteuid() == 0) {
+    GTEST_SKIP() << "RLIMIT_NPROC does not bind root";
+  }
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    // 3: right.  20 + n: n of the burst accepted.  10+: setup failed.
+    // 99: the limit did not stop a thread here.
+    GCU_Loop * loop = nullptr;
+    if (gcu_loop_create(&loop, nullptr) != GCU_LOOP_OK) _exit(10);
+    Script script;
+    script.closed = true;
+    GCU_Resolver_Config config;
+    gcu_resolver_config_default(&config);
+    config.max_running = 2;
+    config.max_queued = 3;
+    config.query = &Script::query;
+    config.query_data = &script;
+    GCU_Resolver * resolver = nullptr;
+    if (gcu_resolver_create(&resolver, &config) != GCU_RESOLVER_OK) _exit(11);
+    Look first;
+    if (gcu_resolver_lookup_start(resolver, loop, &first.lookup, "both.test",
+          1, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM) != GCU_RESOLVER_OK) _exit(12);
+    if (!script.waitEntered(1)) _exit(13);
+    struct rlimit none = {1, 1};
+    if (setrlimit(RLIMIT_NPROC, &none) != 0) _exit(14);
+    pthread_t probe;
+    if (pthread_create(&probe, nullptr, [](void *) -> void * { return nullptr; },
+          nullptr) == 0) {
+      pthread_join(probe, nullptr);
+      _exit(99);
+    }
+    Look burst[20];
+    int accepted = 0;
+    for (Look & l : burst) {
+      if (gcu_resolver_lookup_start(resolver, loop, &l.lookup, "v4.test", 1,
+            GCU_SOCKET_IPV4, GCU_SOCKET_STREAM) == GCU_RESOLVER_OK) {
+        ++accepted;
+      }
+    }
+    if (accepted != 4) _exit(20 + accepted);
+    script.open();
+    auto end = steady_clock::now() + seconds(8);
+    int answered = 0;
+    while (answered != 5 && steady_clock::now() < end) {
+      gcu_loop_run_once(loop, 10);
+      answered = first.calls.load();
+      for (Look & l : burst) answered += l.calls.load();
+    }
+    if (answered != 5) _exit(50);
+    gcu_resolver_destroy(resolver);
+    gcu_loop_destroy(loop);
+    _exit(3);
+  }
+  int status = 0;
+  ASSERT_EQ(child, waitpid(child, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status)) << "the child died: " << status;
+  if (WEXITSTATUS(status) == 99) {
+    GTEST_SKIP() << "RLIMIT_NPROC did not stop a thread in this environment";
+  }
+  EXPECT_EQ(3, WEXITSTATUS(status))
+    << "20 + n means n of the burst were accepted, where 4 are due";
+}
+#endif
+
+TEST_F(ResolverTest, NoQueueMeansOneLookupPerPlaceEvenInABurst) {
+  ASSERT_NO_FATAL_FAILURE(scripted(1, 0));
+  script.closed = true;
+  Look a, b, c;
+  ASSERT_EQ(GCU_RESOLVER_OK, start(a, "both.test"));
+  EXPECT_EQ(GCU_RESOLVER_ERR_LIMIT, start(b, "both.test"));
+  EXPECT_EQ(GCU_RESOLVER_ERR_LIMIT, start(c, "both.test"));
+  script.open();
+  ASSERT_TRUE(pump([&] { return a.calls.load() > 0; }));
 }
 
 TEST_F(ResolverTest, AQueuedLookupCanceledLeavesTheQueueAtOnce) {

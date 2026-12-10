@@ -64,6 +64,8 @@
  *     system's resolver waits for the call to return.
  *   - `GCU_RESOLVER_PLANT_FREE_REFUSED`: a job whose post the loop refused
  *     is freed while its record still points at it.
+ *   - `GCU_RESOLVER_PLANT_LOOSE_QUEUE`: the queue limit is enforced only
+ *     while every place is taken, so a burst is accepted whole.
  */
 
 #include <stdlib.h>
@@ -676,8 +678,19 @@ GCU_Resolver_Result gcu_resolver_lookup_start(
   gcu_loop_op_init(&job->post, gcu_resolver_deliver, job);
 
   GCU_MUTEX_LOCK(resolver->mutex);
+#ifdef GCU_RESOLVER_PLANT_LOOSE_QUEUE
+  // The planted defect, as the code stood: only a full set of running
+  // lookups lets the queue limit bite, so a burst that arrives before any
+  // thread has taken a lookup is accepted whole.
   if (resolver->running >= resolver->max_running
       && resolver->queued >= resolver->max_queued) {
+#else
+  // Every lookup waiting is either promised one of the places not yet taken
+  // (max_running - running) or counts against max_queued.  Counting only
+  // running lookups let a burst through before any thread had taken one.
+  if (resolver->queued
+      >= resolver->max_queued + (resolver->max_running - resolver->running)) {
+#endif
     GCU_MUTEX_UNLOCK(resolver->mutex);
     gcu_allocator_free(resolver->allocator, job);
     return GCU_RESOLVER_ERR_LIMIT;

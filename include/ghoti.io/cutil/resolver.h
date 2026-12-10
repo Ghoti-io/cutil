@@ -82,7 +82,9 @@
  *
  * At most `max_running` lookups are in the system's resolver at once; more
  * wait, at most `max_queued` of them, and a start beyond that is refused with
- * ::GCU_RESOLVER_ERR_LIMIT.  An answer with more than `max_addresses`
+ * ::GCU_RESOLVER_ERR_LIMIT.  So at most `max_running + max_queued` lookups
+ * are accepted and not yet answered, counting from when each is started,
+ * however quickly the starts come.  An answer with more than `max_addresses`
  * addresses is ::GCU_RESOLVER_ERR_LIMIT, never a silently shortened list.
  *
  * ## Names

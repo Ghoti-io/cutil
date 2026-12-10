@@ -80,6 +80,21 @@ Lookups beyond the cap wait in a queue of at most `max_queued`, and a start
 beyond that is refused with `ERR_LIMIT`: work is refused, never dropped
 silently.
 
+The limit counts places promised, not places taken. A lookup that has been
+started but not yet picked up by a thread is waiting either for one of the
+`max_running - running` places still free or in the queue, so a start is
+refused once `queued >= max_queued + (max_running - running)`. Comparing
+`running` against the cap alone, as the first version did, let a burst of
+starts through before any thread had taken one: with `max_running` 1 and
+`max_queued` 0, over two hundred were accepted. A test starts twenty back to
+back with two places and a queue of three and requires exactly five. That
+test depends on timing, because threads that take their lookups first make
+the old rule right by accident. So the planted gate uses a second test that
+does not: in a forked child, one thread is held in its call with a cap of two,
+and `RLIMIT_NPROC` stops any second thread. One place stays free through the
+whole burst, and exactly four more are admitted. `make check-network-defects`
+restores the old rule and requires that test to fail.
+
 ### 4. Cancel is final, and never waits
 
 When `gcu_resolver_lookup_cancel()` returns `OK`, the callback will not be
