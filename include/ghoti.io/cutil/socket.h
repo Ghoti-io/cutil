@@ -595,6 +595,84 @@ GCU_API GCU_Socket_Result gcu_socket_close(GCU_Socket * socket);
 GCU_API GCU_Socket_Error_Kind gcu_socket_error_kind(int os_error);
 
 /**
+ * The source address's configuration status is "deprecated" (RFC 4862).
+ * IPv6 only: an IPv4 address is never reported so.
+ */
+#define GCU_SOCKET_SOURCE_DEPRECATED 0x1u
+
+/**
+ * The source address is a mobile node's home address (RFC 6275).  Reported
+ * on Linux only, the one supported system that records it.
+ */
+#define GCU_SOCKET_SOURCE_HOME 0x2u
+
+/**
+ * The destination is reached through an interface that carries one IP
+ * version inside another (a transition mechanism: 6in4, 6to4, ISATAP, 6rd,
+ * Teredo, IPv6 over GRE, IPv4 over IPv6).
+ */
+#define GCU_SOCKET_SOURCE_ENCAPSULATED 0x4u
+
+/**
+ * What the system would send from, to reach one destination.  See
+ * gcu_socket_source_addresses().
+ *
+ * A property the system does not report is left unset (no flag, a
+ * `prefix_length` of 0), never guessed.
+ */
+typedef struct GCU_Socket_Source {
+  size_t size;                 ///< `sizeof(GCU_Socket_Source)`.
+  bool available;              ///< There is a source address: the system
+                               ///<   has a way to this destination.
+  int os_error;                ///< When not `available`, why; else 0.
+  GCU_Socket_Address address;  ///< The source address, port 0.  Meaningful
+                               ///<   only when `available`.
+  uint32_t flags;              ///< `GCU_SOCKET_SOURCE_` flags.
+  uint8_t prefix_length;       ///< Bits of the source address's on-link
+                               ///<   prefix, or 0 when not known.
+  uint32_t interface_index;    ///< The outgoing interface, or 0 when not
+                               ///<   known.
+} GCU_Socket_Source;
+
+/**
+ * Ask which source address the system would use for each of a list of
+ * destinations, and what it says about that address: what destination
+ * address selection (RFC 6724, section 6) needs to know.
+ *
+ * **Nothing is sent.**  For each destination a datagram socket is connected,
+ * which on a datagram socket only records the destination and chooses the
+ * route and the source, and then its local address is read back.  A
+ * destination's port does not matter; 0 is accepted.  A link-local IPv6
+ * destination needs its `scope_id`.
+ *
+ * The call does not wait for the network, so it may be made on a loop's
+ * thread.  It reads the system's current state: an answer is a snapshot.
+ *
+ * A destination the system has no way to reach (no route, no address of that
+ * family, a route that forbids it) is not an error of this call: its entry
+ * is not `available`, with the system's reason in `os_error`.
+ *
+ * | System  | Source address | Prefix | Deprecated | Home | Encapsulated |
+ * | ------- | -------------- | ------ | ---------- | ---- | ------------ |
+ * | Linux   | yes            | yes    | yes        | yes  | yes          |
+ * | Windows | yes            | yes    | yes        | no   | yes          |
+ * | macOS   | yes            | yes    | yes        | no   | yes          |
+ * | others  | yes            | yes    | no         | no   | no           |
+ *
+ * @param destinations @p count addresses.
+ * @param count How many.  0 is accepted and does nothing.
+ * @param out @p count entries, each written on ::GCU_SOCKET_OK.
+ * @return ::GCU_SOCKET_OK; ::GCU_SOCKET_ERR_INVALID for NULL, or for an
+ *   address with a size or family this library does not know (nothing is
+ *   written); or ::GCU_SOCKET_ERR_OS when the system could not make a
+ *   socket to ask with (out of descriptors or buffers), in which case the
+ *   entries say nothing and `gcu_error_last()` has the reason.
+ */
+GCU_API GCU_Socket_Result gcu_socket_source_addresses(
+  const GCU_Socket_Address * destinations, size_t count,
+  GCU_Socket_Source * out);
+
+/**
  * A short name for a result, for messages.
  *
  * @param result Any value; one out of range gets a placeholder.

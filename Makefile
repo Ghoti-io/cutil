@@ -286,7 +286,7 @@ ifeq ($(OS_NAME), Windows)
 # lives in mswsock. atomic_wait.c's WaitOnAddress and WakeByAddress* are in
 # synchronization (Windows 8 and later).
 # Placed after the OS block because OS_NAME is not known before it.
-LDFLAGS += -luserenv -lbcrypt -lws2_32 -lmswsock -lsynchronization
+LDFLAGS += -luserenv -lbcrypt -lws2_32 -lmswsock -lsynchronization -liphlpapi
 endif
 
 # ---------------------------------------------------------------------------
@@ -380,6 +380,7 @@ LIBOBJECTS := \
 	$(OBJ_DIR)/semaphore.o \
 	$(OBJ_DIR)/sequencer.o \
 	$(OBJ_DIR)/socket.o \
+	$(OBJ_DIR)/socket_source.o \
 	$(OBJ_DIR)/string.o \
 	$(OBJ_DIR)/subprocess.o \
 	$(OBJ_DIR)/thread.o \
@@ -404,7 +405,7 @@ CLANG := $(shell command -v clang 2>/dev/null)
 # Sources whose #ifdef _WIN32 bodies are parse-checked. Add a file here in
 # the same commit that gives it a Windows branch, or the branch ships
 # untokenised.
-WIN32_PARSE_SOURCES := src/atomic_wait.c src/clock.c src/cond.c src/once.c src/rwlock.c src/error.c src/tls.c src/env.c src/library.c src/filelock.c src/mmap.c src/subprocess.c src/fiber.c src/socket.c src/loop.c src/resolver.c src/pool.c src/managed-pool.c
+WIN32_PARSE_SOURCES := src/atomic_wait.c src/clock.c src/cond.c src/once.c src/rwlock.c src/error.c src/tls.c src/env.c src/library.c src/filelock.c src/mmap.c src/subprocess.c src/fiber.c src/socket.c src/socket_source.c src/loop.c src/resolver.c src/pool.c src/managed-pool.c
 
 
 
@@ -417,7 +418,7 @@ all: $(APP_DIR)/$(TARGET) ## Build the shared library
 # Dependency Inclusion
 ####################################################################
 # Compiler-generated .d files (see -MMD -MP -MF in compile commands).
-TEST_NAMES := test-macros test-type test-cond test-once test-rwlock test-error test-utf test-utf-n test-tls test-env test-library test-filelock test-atomic test-barrier test-mmap test-subprocess test-memory test-memory-inline test-hash test-mutex test-random test-semaphore test-string test-base64 test-thread test-vector test-array test-allocator test-safemath test-safemath-portable test-pool test-sequencer test-fiber test-socket test-loop test-clock test-resolver test-path test-file test-dir
+TEST_NAMES := test-macros test-type test-cond test-once test-rwlock test-error test-utf test-utf-n test-tls test-env test-library test-filelock test-atomic test-barrier test-mmap test-subprocess test-memory test-memory-inline test-hash test-mutex test-random test-semaphore test-string test-base64 test-thread test-vector test-array test-allocator test-safemath test-safemath-portable test-pool test-sequencer test-fiber test-socket test-socket-source test-loop test-clock test-resolver test-path test-file test-dir
 TEST_BINARIES := $(foreach t,$(TEST_NAMES),$(APP_DIR)/$(t)$(EXE_EXTENSION))
 TEST_DEPFILES := $(addprefix $(APP_DIR)/,$(TEST_NAMES:%=%.d))
 DEPFILES := $(LIBOBJECTS:.o=.d) $(TEST_DEPFILES)
@@ -742,6 +743,11 @@ $(APP_DIR)/test-socket$(EXE_EXTENSION): test/test-socket.cpp $(FLAGS_STAMP) | $(
 	@printf "\n### Compiling Socket Test ###\n"
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(INCLUDE) -MMD -MP -MF $(APP_DIR)/test-socket.d -o $@ $< $(LDFLAGS) $(TESTFLAGS) $(CUTILLIBRARY)
+
+$(APP_DIR)/test-socket-source$(EXE_EXTENSION): test/test-socket-source.cpp $(FLAGS_STAMP) | $(APP_DIR)/$(TARGET)
+	@printf "\n### Compiling Socket Source Test ###\n"
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDE) -MMD -MP -MF $(APP_DIR)/test-socket-source.d -o $@ $< $(LDFLAGS) $(TESTFLAGS) $(CUTILLIBRARY)
 
 $(APP_DIR)/test-loop$(EXE_EXTENSION): test/test-loop.cpp $(FLAGS_STAMP) | $(APP_DIR)/$(TARGET)
 	@printf "\n### Compiling Loop Test ###\n"
@@ -1714,7 +1720,10 @@ NETWORK_PLANTS := clock-backwards:clock:GCU_CLOCK_PLANT_BACKWARDS \
 	resolver-cancel-waits:resolver:GCU_RESOLVER_PLANT_CANCEL_WAITS \
 	resolver-free-refused:resolver:GCU_RESOLVER_PLANT_FREE_REFUSED \
 	resolver-loose-queue:resolver:GCU_RESOLVER_PLANT_LOOSE_QUEUE \
-	resolver-both-families:resolver:GCU_RESOLVER_PLANT_WAIT_BOTH_FAMILIES
+	resolver-both-families:resolver:GCU_RESOLVER_PLANT_WAIT_BOTH_FAMILIES \
+	source-no-state:socket_source:GCU_SOCKET_SOURCE_PLANT_NO_STATE \
+	source-no-connect:socket_source:GCU_SOCKET_SOURCE_PLANT_NO_CONNECT \
+	source-no-error:socket_source:GCU_SOCKET_SOURCE_PLANT_KEEP_ERROR
 
 define MODULE_PLANT_RULE
 $(APP_DIR)/plant-$(1)/$(2).o: src/$(2).c $(FLAGS_STAMP) \
@@ -1736,12 +1745,39 @@ $(foreach p,$(NETWORK_PLANTS),$(eval $(call MODULE_PLANT_RULE,net-$(word 1,$(sub
 
 NETWORK_PLANT_LIBS := $(foreach p,$(NETWORK_PLANTS),$(APP_DIR)/plant-net-$(word 1,$(subst :, ,$(p)))/$(TARGET))
 
+# What socket_source.c reads out of the kernel's messages is in a header the
+# test compiles itself, so a defect in it is planted in the test program, and
+# the control is the program without it.  And the code for a system without
+# netlink (getifaddrs) is built into a library of its own on Linux and must
+# pass the same tests, since no gate here builds on such a system.
+SOURCE_READ_PLANTS := not-deprecated:GCU_SOCKET_SOURCE_PLANT_NOT_DEPRECATED \
+	not-home:GCU_SOCKET_SOURCE_PLANT_NOT_HOME \
+	wrong-interface:GCU_SOCKET_SOURCE_PLANT_WRONG_INTERFACE \
+	ipv4-encapsulation:GCU_SOCKET_SOURCE_PLANT_IPV4_ENCAPSULATION
+
+define SOURCE_READ_PLANT_RULE
+$(APP_DIR)/plant-source-$(1)/test-socket-source: test/test-socket-source.cpp \
+		$(FLAGS_STAMP) | $(APP_DIR)/$(TARGET)
+	@printf "\n### Compiling the source test with $(2) planted ###\n"
+	@mkdir -p $$(@D)
+	$$(CXX) $$(CXXFLAGS) -D$(2) $$(INCLUDE) -MMD -MP -MF $$@.d -o $$@ $$< \
+		$$(LDFLAGS) $$(TESTFLAGS) $$(CUTILLIBRARY)
+endef
+$(foreach p,$(SOURCE_READ_PLANTS),$(eval $(call SOURCE_READ_PLANT_RULE,$(word 1,$(subst :, ,$(p))),$(word 2,$(subst :, ,$(p))))))
+
+SOURCE_READ_PLANT_TESTS := $(foreach p,$(SOURCE_READ_PLANTS),$(APP_DIR)/plant-source-$(word 1,$(subst :, ,$(p)))/test-socket-source)
+-include $(SOURCE_READ_PLANT_TESTS:%=%.d)
+
+$(eval $(call MODULE_PLANT_RULE,source-portable,socket_source,GCU_SOCKET_SOURCE_PORTABLE))
+
 .PHONY: check-network-defects
 check-network-defects: ## Plant each way the clock, resolver and socket adoption can be wrong and require the tests to notice
 ifeq ($(OS_NAME), Linux)
 check-network-defects: $(APP_DIR)/$(TARGET) $(APP_DIR)/test-clock$(EXE_EXTENSION) \
 		$(APP_DIR)/test-socket$(EXE_EXTENSION) \
-		$(APP_DIR)/test-resolver$(EXE_EXTENSION) $(NETWORK_PLANT_LIBS)
+		$(APP_DIR)/test-resolver$(EXE_EXTENSION) $(NETWORK_PLANT_LIBS) \
+		$(APP_DIR)/test-socket-source$(EXE_EXTENSION) $(SOURCE_READ_PLANT_TESTS) \
+		$(APP_DIR)/plant-source-portable/$(TARGET)
 endif
 check-network-defects:
 	@printf "\n### Planting each clock, resolver and adoption defect; the tests must report it ###\n"
@@ -1781,6 +1817,41 @@ else
 		$(APP_DIR)/test-resolver "$(APP_DIR)" "$(APP_DIR)/plant-net-resolver-both-families" \
 		'FAILED +\] ResolverTest\.EachFamilysAnswerArrivesWhileTheOtherIsStillHeld' \
 		LD_PRELOAD= GTEST_FILTER='ResolverTest.EachFamilysAnswerArrivesWhileTheOtherIsStillHeld'; \
+	sh test/check-loop-defects.sh "source-no-state (nothing read)" \
+		$(APP_DIR)/test-socket-source "$(APP_DIR)" "$(APP_DIR)/plant-net-source-no-state" \
+		'FAILED +\] SocketSourceTest\.TheIpv4LoopbackIsItsOwnSourceWithItsPrefix' \
+		LD_PRELOAD= GTEST_FILTER='SocketSourceTest.TheIpv4LoopbackIsItsOwnSourceWithItsPrefix'; \
+	sh test/check-loop-defects.sh "source-no-connect (no route asked)" \
+		$(APP_DIR)/test-socket-source "$(APP_DIR)" "$(APP_DIR)/plant-net-source-no-connect" \
+		'FAILED +\] SocketSourceTest\.ADestinationTheSystemCannotReachHasNoSource' \
+		LD_PRELOAD= GTEST_FILTER='SocketSourceTest.ADestinationTheSystemCannotReachHasNoSource'; \
+	sh test/check-loop-defects.sh "source-no-error (reason dropped)" \
+		$(APP_DIR)/test-socket-source "$(APP_DIR)" "$(APP_DIR)/plant-net-source-no-error" \
+		'FAILED +\] SocketSourceTest\.ADestinationTheSystemCannotReachHasNoSource' \
+		LD_PRELOAD= GTEST_FILTER='SocketSourceTest.ADestinationTheSystemCannotReachHasNoSource'; \
+	GCU_GATE_CONTROL=$(APP_DIR)/test-socket-source \
+	sh test/check-loop-defects.sh "source-not-deprecated" \
+		$(APP_DIR)/plant-source-not-deprecated/test-socket-source "$(APP_DIR)" "$(APP_DIR)" \
+		'FAILED +\] SocketSourceTest\.ADeprecatedAddressIsReported' \
+		LD_PRELOAD= GTEST_FILTER='SocketSourceTest.ADeprecatedAddressIsReported'; \
+	GCU_GATE_CONTROL=$(APP_DIR)/test-socket-source \
+	sh test/check-loop-defects.sh "source-not-home" \
+		$(APP_DIR)/plant-source-not-home/test-socket-source "$(APP_DIR)" "$(APP_DIR)" \
+		'FAILED +\] SocketSourceTest\.AHomeAddressIsReported' \
+		LD_PRELOAD= GTEST_FILTER='SocketSourceTest.AHomeAddressIsReported'; \
+	GCU_GATE_CONTROL=$(APP_DIR)/test-socket-source \
+	sh test/check-loop-defects.sh "source-wrong-interface" \
+		$(APP_DIR)/plant-source-wrong-interface/test-socket-source "$(APP_DIR)" "$(APP_DIR)" \
+		'FAILED +\] SocketSourceTest\.TheOutgoingInterfacesAddressWinsOverAnothers' \
+		LD_PRELOAD= GTEST_FILTER='SocketSourceTest.TheOutgoingInterfacesAddressWinsOverAnothers'; \
+	GCU_GATE_CONTROL=$(APP_DIR)/test-socket-source \
+	sh test/check-loop-defects.sh "source-ipv4-encapsulation" \
+		$(APP_DIR)/plant-source-ipv4-encapsulation/test-socket-source "$(APP_DIR)" "$(APP_DIR)" \
+		'FAILED +\] SocketSourceTest\.OnlyALinkCarryingTheOtherVersionIsEncapsulation' \
+		LD_PRELOAD= GTEST_FILTER='SocketSourceTest.OnlyALinkCarryingTheOtherVersionIsEncapsulation'; \
+	printf '  %-38s ' "portable arm passes its tests"; \
+	LD_PRELOAD= LD_LIBRARY_PATH="$(APP_DIR)/plant-source-portable" \
+		$(APP_DIR)/test-socket-source --gtest_brief=1; \
 	printf "\033[0;32mEvery planted network defect was caught.\033[0m\n"
 endif
 

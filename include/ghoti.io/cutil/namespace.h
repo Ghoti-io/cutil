@@ -783,5 +783,7 @@
 #define gcu_socket_address_to_native_ GHOTIIO_CUTIL(gcu_socket_address_to_native_)
 #define gcu_socket_address_from_native_ GHOTIIO_CUTIL(gcu_socket_address_from_native_)
 #define gcu_socket_startup_ GHOTIIO_CUTIL(gcu_socket_startup_)
+#define GCU_Socket_Source GHOTIIO_CUTIL(GCU_Socket_Source)
+#define gcu_socket_source_addresses GHOTIIO_CUTIL(gcu_socket_source_addresses)
 
 #endif // GHOTI_IO_GCU_NAMESPACE_H

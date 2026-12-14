@@ -100,7 +100,9 @@ later, with its own rounding mode, pinned to the thread that made it. It is
 the mechanism only; which fiber runs next is the caller's policy.
 `socket.h` is non-blocking TCP and UDP over BSD sockets and Winsock, with
 addresses as numbers, and adoption of a socket the process was handed (an
-inherited listener, checked to be one). `loop.h` is the event loop that
+inherited listener, checked to be one). It also says which source address
+the system would use for a destination, and what it knows about that address,
+for sorting destinations (RFC 6724). `loop.h` is the event loop that
 drives them: start a read, write, accept, connect, datagram or timer as a
 record the caller owns, and learn when it completed (`epoll` on Linux, an I/O
 completion port on Windows). Another thread can only post work into a loop,

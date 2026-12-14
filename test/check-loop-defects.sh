@@ -34,6 +34,9 @@ gooddir=$3
 plantdir=$4
 expect=$5
 shift 5
+# A defect planted in the test program itself: the control is the program
+# without it, named by GCU_GATE_CONTROL.
+control=${GCU_GATE_CONTROL:-$binary}
 
 out=$(mktemp) || exit 2
 trap 'rm -f "$out"' EXIT
@@ -42,11 +45,12 @@ trap 'rm -f "$out"' EXIT
 run_tests() {
   dir=$1
   shift
-  env "$@" LD_LIBRARY_PATH="$dir" "$binary" --gtest_brief=1 >"$out" 2>&1
+  env "$@" LD_LIBRARY_PATH="$dir" "$program" --gtest_brief=1 >"$out" 2>&1
 }
 
 printf '  %-38s ' "$name"
 
+program=$control
 run_tests "$gooddir" "$@"
 status=$?
 if [ "$status" -ne 0 ]; then
@@ -61,6 +65,7 @@ if grep -Eq "$expect" "$out"; then
   exit 1
 fi
 
+program=$binary
 run_tests "$plantdir" "$@"
 status=$?
 if [ "$status" -eq 0 ] && [ "${GCU_GATE_MAY_EXIT_ZERO:-0}" != 1 ]; then

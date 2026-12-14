@@ -362,6 +362,10 @@ typedef int INT;
 #define WSAECANCELLED 10103L
 #define SIO_GET_EXTENSION_FUNCTION_POINTER 0xC8000006
 #define ERROR_NOT_FOUND 1168UL
+#define NO_ERROR 0UL
+#define AF_UNSPEC 0
+#define WSAEAFNOSUPPORT 10047L
+#define WSAEPROTONOSUPPORT 10043L
 
 typedef struct _GCU_STUB_WSADATA {
   WORD wVersion;
@@ -401,6 +405,7 @@ int bind(SOCKET s, const struct sockaddr * name, int namelen);
 int listen(SOCKET s, int backlog);
 int getsockname(SOCKET s, struct sockaddr * name, int * namelen);
 int getpeername(SOCKET s, struct sockaddr * name, int * namelen);
+int connect(SOCKET s, const struct sockaddr * name, int namelen);
 int setsockopt(SOCKET s, int level, int optname, const char * optval, int optlen);
 int getsockopt(SOCKET s, int level, int optname, char * optval, int * optlen);
 int shutdown(SOCKET s, int how);

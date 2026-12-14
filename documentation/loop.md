@@ -312,6 +312,47 @@ an `exec` of the test program, which adopts it, accepts a connection
 through its loop and writes on it. A second listener left not inheritable
 must be closed by the `exec`.
 
+### 2.10 Which source address
+
+`gcu_socket_source_addresses()` says, for each of a list of destinations,
+which of the host's addresses it would send from and what is known about that
+address. It is what RFC 6724 section 6 (destination address selection) needs
+and a program cannot learn from the destinations alone: whether there is a
+source at all (Rule 1), its scope and label (Rules 2 and 5, from the address),
+whether it is deprecated (Rule 3) or a home address (Rule 4), whether the way
+there carries one IP version inside another (Rule 7), and the length of its
+on-link prefix (Rule 9, whose common prefix stops at the source's prefix,
+section 2.2). The library does not sort: the rules are the caller's.
+
+The source is found by connecting a datagram socket, which on every system
+records the destination, picks a route and a source address, and sends
+nothing. That is the system's own choice, the one a TCP connect to the same
+destination makes, and it needs no privilege. One call answers a whole list,
+reading the system's address table once per 32 destinations, and waits for
+nothing from the network, so a loop thread may make it.
+
+What is said about the source comes from a different place on each system:
+
+| System | Where | Deprecated | Home | Encapsulation |
+| ------ | ----- | ---------- | ---- | ------------- |
+| Linux | netlink: `RTM_GETADDR`, `RTM_GETROUTE`, `RTM_GETLINK` | `IFA_F_DEPRECATED` | `IFA_F_HOMEADDRESS` | the outgoing link is `sit` or `ipgre` (IPv6 inside IPv4), or `ip6tnl` or `ip6gre` (IPv4 inside IPv6) |
+| Windows | `GetUnicastIpAddressTable`, `GetBestInterfaceEx`, `GetIfEntry2` | `IpDadStateDeprecated` | not recorded | the interface's tunnel type is 6in4, 6to4, ISATAP, Teredo or IP-HTTPS |
+| macOS | `getifaddrs`, `SIOCGIFAFLAG_IN6` | `IN6_IFF_DEPRECATED` | not recorded | the source's interface is `gif` or `stf` |
+| others | `getifaddrs` | not read | not recorded | not read |
+
+No system here records a care-of address, so the library has no flag for one.
+An IPv4 address is never reported deprecated (RFC 6724, 3.2: always
+"preferred"). State that cannot be read (netlink refused by a sandbox, say)
+is left unset rather than failing the call: the sources are still right, and
+a sort that lacks a property simply does not decide by it.
+
+The Windows and macOS arms have not run on those systems. On Linux the
+`getifaddrs` arm is built with `GCU_SOCKET_SOURCE_PORTABLE` and passes the
+same tests. The states a test host cannot be in without privilege (a
+deprecated or home address, a tunnel) are given to the message reader as
+messages built by the test; with `GCU_TEST_NET_ADMIN=1`, in a disposable
+network namespace, the test also makes them for real.
+
 ## 3. The Linux arm
 
 `epoll` with level-triggered registration, dropped whenever both of a
