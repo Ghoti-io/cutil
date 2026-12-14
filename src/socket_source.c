@@ -55,6 +55,7 @@
 #include <ghoti.io/cutil/socket.h>
 
 #include "socket_internal.h"
+#include "socket_source_internal.h"
 
 #ifndef _WIN32
 #include <errno.h>
@@ -67,7 +68,6 @@
 #if defined(__linux__) && !defined(_WIN32) \
   && !defined(GCU_SOCKET_SOURCE_PORTABLE)
 #define GCU_SOURCE_NETLINK 1
-#include "socket_source_internal.h"
 #elif !defined(_WIN32)
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -82,9 +82,6 @@
 // The discard service's port, for a destination given without one: some
 // systems refuse to connect a datagram socket to port 0.
 #define GCU_SOURCE_ANY_PORT 9
-
-/** Entries read with one pass over the system's tables. */
-#define GCU_SOURCE_BATCH 32
 
 //
 // The source address itself.
@@ -169,18 +166,6 @@ static bool gcu_source_address(
 
 #if defined(GCU_SOURCE_NETLINK)
 
-/** A request and room for one datagram of a reply. */
-typedef union GCU_Source_Buffer {
-  struct nlmsghdr header;
-  unsigned char bytes[8192];
-} GCU_Source_Buffer;
-
-typedef struct GCU_Source_Netlink {
-  int fd;
-  uint32_t sequence;
-  GCU_Source_Buffer buffer;
-} GCU_Source_Netlink;
-
 /**
  * Send the request built in the buffer.  False when the kernel refused.
  */
@@ -210,162 +195,18 @@ static size_t gcu_source_receive(GCU_Source_Netlink * link) {
   }
 }
 
-/** The message at @p at, when the datagram holds all of it. */
-static const struct nlmsghdr * gcu_source_message(
-  const GCU_Source_Netlink * link, size_t length, size_t at) {
-  if (at + sizeof(struct nlmsghdr) > length) {
-    return NULL;
-  }
-  const struct nlmsghdr * message =
-    (const struct nlmsghdr *)(const void *)(link->buffer.bytes + at);
-  if (message->nlmsg_len < sizeof(struct nlmsghdr)
-      || message->nlmsg_len > length - at) {
-    return NULL;
-  }
-  return message;
-}
-
-/** The outgoing interface the routing table picks for a destination. */
-static uint32_t gcu_source_route(
-  GCU_Source_Netlink * link, const GCU_Socket_Address * destination) {
-  size_t width = destination->family == GCU_SOCKET_IPV4 ? 4 : 16;
-  memset(&link->buffer, 0, 128);
-  size_t at = gcu_source_align_(sizeof(struct nlmsghdr));
-  struct rtmsg route;
-  memset(&route, 0, sizeof(route));
-  route.rtm_family =
-    destination->family == GCU_SOCKET_IPV4 ? AF_INET : AF_INET6;
-  route.rtm_dst_len = (unsigned char)(width * 8);
-  memcpy(link->buffer.bytes + at, &route, sizeof(route));
-  at += gcu_source_align_(sizeof(route));
-
-  struct rtattr attribute;
-  attribute.rta_type = RTA_DST;
-  attribute.rta_len =
-    (unsigned short)(gcu_source_align_(sizeof(attribute)) + width);
-  memcpy(link->buffer.bytes + at, &attribute, sizeof(attribute));
-  memcpy(link->buffer.bytes + at + gcu_source_align_(sizeof(attribute)),
-    destination->bytes, width);
-  at += gcu_source_align_(attribute.rta_len);
-  if (destination->scope_id && destination->family == GCU_SOCKET_IPV6) {
-    attribute.rta_type = RTA_OIF;
-    attribute.rta_len = (unsigned short)(
-      gcu_source_align_(sizeof(attribute)) + sizeof(uint32_t));
-    memcpy(link->buffer.bytes + at, &attribute, sizeof(attribute));
-    memcpy(link->buffer.bytes + at + gcu_source_align_(sizeof(attribute)),
-      &destination->scope_id, sizeof(uint32_t));
-    at += gcu_source_align_(attribute.rta_len);
-  }
-  link->buffer.header.nlmsg_len = (uint32_t)at;
-  link->buffer.header.nlmsg_type = RTM_GETROUTE;
-  link->buffer.header.nlmsg_flags = NLM_F_REQUEST;
-  if (!gcu_source_send(link)) {
-    return 0;
-  }
-
-  size_t length = gcu_source_receive(link);
-  const struct nlmsghdr * reply = gcu_source_message(link, length, 0);
-  size_t fixed = gcu_source_align_(sizeof(struct nlmsghdr))
-    + gcu_source_align_(sizeof(struct rtmsg));
-  if (!reply || reply->nlmsg_type != RTM_NEWROUTE
-      || reply->nlmsg_len < fixed) {
-    return 0;
-  }
-  for (at = fixed; at + sizeof(attribute) <= reply->nlmsg_len;) {
-    memcpy(&attribute, link->buffer.bytes + at, sizeof(attribute));
-    if (attribute.rta_len < sizeof(attribute)
-        || attribute.rta_len > reply->nlmsg_len - at) {
-      break;
-    }
-    if (attribute.rta_type == RTA_OIF
-        && attribute.rta_len >= sizeof(attribute) + sizeof(uint32_t)) {
-      uint32_t index;
-      memcpy(&index,
-        link->buffer.bytes + at + gcu_source_align_(sizeof(attribute)),
-        sizeof(index));
-      return index;
-    }
-    at += gcu_source_align_(attribute.rta_len);
-  }
-  return 0;
-}
-
-/** An interface's link type (an `ARPHRD_` value), or 0. */
-static unsigned gcu_source_link_type(
-  GCU_Source_Netlink * link, uint32_t index) {
-  memset(&link->buffer, 0, 64);
-  size_t header = gcu_source_align_(sizeof(struct nlmsghdr));
-  struct ifinfomsg info;
-  memset(&info, 0, sizeof(info));
-  info.ifi_family = AF_UNSPEC;
-  info.ifi_index = (int)index;
-  memcpy(link->buffer.bytes + header, &info, sizeof(info));
-  link->buffer.header.nlmsg_len = (uint32_t)(header + sizeof(info));
-  link->buffer.header.nlmsg_type = RTM_GETLINK;
-  link->buffer.header.nlmsg_flags = NLM_F_REQUEST;
-  if (!gcu_source_send(link)) {
-    return 0;
-  }
-  // Only the fixed part is read, so a longer reply cut short does not matter.
-  size_t length = gcu_source_receive(link);
-  if (length < header + sizeof(info)
-      || link->buffer.header.nlmsg_type != RTM_NEWLINK) {
-    return 0;
-  }
-  memcpy(&info, link->buffer.bytes + header, sizeof(info));
-  return info.ifi_type;
-}
-
 static void gcu_source_describe(const GCU_Socket_Address * destinations,
   GCU_Socket_Source * entries, size_t count) {
   GCU_Source_Netlink link;
+  link.send = gcu_source_send;
+  link.receive = gcu_source_receive;
+  link.context = NULL;
   link.sequence = 0;
   link.fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
   if (link.fd < 0) {
     return;
   }
-
-  for (size_t i = 0; i < count; i++) {
-    if (entries[i].available) {
-      entries[i].interface_index = gcu_source_route(&link, &destinations[i]);
-    }
-  }
-
-  // One dump of every address, matched against every entry.
-  unsigned char rank[GCU_SOURCE_BATCH] = {0};
-  memset(&link.buffer, 0, 64);
-  size_t header = gcu_source_align_(sizeof(struct nlmsghdr));
-  link.buffer.header.nlmsg_len = (uint32_t)(header + sizeof(struct ifaddrmsg));
-  link.buffer.header.nlmsg_type = RTM_GETADDR;
-  link.buffer.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
-  bool more = gcu_source_send(&link);
-  while (more) {
-    size_t length = gcu_source_receive(&link);
-    size_t at = 0;
-    const struct nlmsghdr * message;
-    more = length > 0;
-    while ((message = gcu_source_message(&link, length, at)) != NULL) {
-      if (message->nlmsg_type == NLMSG_DONE
-          || message->nlmsg_type == NLMSG_ERROR) {
-        more = false;
-        break;
-      }
-      for (size_t i = 0; i < count; i++) {
-        if (entries[i].available) {
-          gcu_source_apply_address_(message, &entries[i], &rank[i]);
-        }
-      }
-      at += gcu_source_align_(message->nlmsg_len);
-    }
-  }
-
-  for (size_t i = 0; i < count; i++) {
-    if (entries[i].available && entries[i].interface_index
-        && gcu_source_link_encapsulates_(destinations[i].family,
-          gcu_source_link_type(&link, entries[i].interface_index))) {
-      entries[i].flags |= GCU_SOCKET_SOURCE_ENCAPSULATED;
-    }
-  }
+  gcu_source_describe_(&link, destinations, entries, count);
   close(link.fd);
 }
 

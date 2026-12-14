@@ -1753,7 +1753,9 @@ NETWORK_PLANT_LIBS := $(foreach p,$(NETWORK_PLANTS),$(APP_DIR)/plant-net-$(word 
 SOURCE_READ_PLANTS := not-deprecated:GCU_SOCKET_SOURCE_PLANT_NOT_DEPRECATED \
 	not-home:GCU_SOCKET_SOURCE_PLANT_NOT_HOME \
 	wrong-interface:GCU_SOCKET_SOURCE_PLANT_WRONG_INTERFACE \
-	ipv4-encapsulation:GCU_SOCKET_SOURCE_PLANT_IPV4_ENCAPSULATION
+	ipv4-encapsulation:GCU_SOCKET_SOURCE_PLANT_IPV4_ENCAPSULATION \
+	no-encapsulation:GCU_SOCKET_SOURCE_PLANT_NO_ENCAPSULATION \
+	no-scope:GCU_SOCKET_SOURCE_PLANT_NO_SCOPE
 
 define SOURCE_READ_PLANT_RULE
 $(APP_DIR)/plant-source-$(1)/test-socket-source: test/test-socket-source.cpp \
@@ -1849,6 +1851,16 @@ else
 		$(APP_DIR)/plant-source-ipv4-encapsulation/test-socket-source "$(APP_DIR)" "$(APP_DIR)" \
 		'FAILED +\] SocketSourceTest\.OnlyALinkCarryingTheOtherVersionIsEncapsulation' \
 		LD_PRELOAD= GTEST_FILTER='SocketSourceTest.OnlyALinkCarryingTheOtherVersionIsEncapsulation'; \
+	GCU_GATE_CONTROL=$(APP_DIR)/test-socket-source \
+	sh test/check-loop-defects.sh "source-no-encapsulation" \
+		$(APP_DIR)/plant-source-no-encapsulation/test-socket-source "$(APP_DIR)" "$(APP_DIR)" \
+		'FAILED +\] SocketSourceTest\.ADestinationOutOfATunnelIsMarkedEncapsulated' \
+		LD_PRELOAD= GTEST_FILTER='SocketSourceTest.ADestinationOutOfATunnelIsMarkedEncapsulated'; \
+	GCU_GATE_CONTROL=$(APP_DIR)/test-socket-source \
+	sh test/check-loop-defects.sh "source-no-scope" \
+		$(APP_DIR)/plant-source-no-scope/test-socket-source "$(APP_DIR)" "$(APP_DIR)" \
+		'FAILED +\] SocketSourceTest\.ALinkLocalDestinationIsRoutedOutOfItsOwnInterface' \
+		LD_PRELOAD= GTEST_FILTER='SocketSourceTest.ALinkLocalDestinationIsRoutedOutOfItsOwnInterface'; \
 	printf '  %-38s ' "portable arm passes its tests"; \
 	LD_PRELOAD= LD_LIBRARY_PATH="$(APP_DIR)/plant-source-portable" \
 		$(APP_DIR)/test-socket-source --gtest_brief=1; \

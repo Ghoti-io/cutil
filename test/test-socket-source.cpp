@@ -44,6 +44,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -377,6 +378,108 @@ TEST_F(SocketSourceTest, OnlyALinkCarryingTheOtherVersionIsEncapsulation) {
     EXPECT_FALSE(gcu_source_link_encapsulates_(GCU_SOCKET_IPV4, type)) << type;
     EXPECT_FALSE(gcu_source_link_encapsulates_(GCU_SOCKET_IPV6, type)) << type;
   }
+}
+
+/**
+ * A kernel with one interface of a chosen link type: it routes every
+ * destination out of the interface the request named, or else out of 7, and
+ * has no addresses to list.
+ */
+struct FakeKernel {
+  GCU_Source_Netlink link{};
+  unsigned type;
+  uint16_t asked = 0;
+  uint32_t named = 0;
+
+  explicit FakeKernel(unsigned link_type) : type(link_type) {
+    link.context = this;
+    link.send = [](GCU_Source_Netlink * l) {
+      static_cast<FakeKernel *>(l->context)->take();
+      return true;
+    };
+    link.receive = [](GCU_Source_Netlink * l) {
+      return static_cast<FakeKernel *>(l->context)->answer();
+    };
+  }
+
+  void take() {
+    asked = link.buffer.header.nlmsg_type;
+    if (asked != RTM_GETROUTE) {
+      return;
+    }
+    named = 0;
+    size_t at = gcu_source_align_(sizeof(struct nlmsghdr))
+      + gcu_source_align_(sizeof(struct rtmsg));
+    while (at + sizeof(struct rtattr) <= link.buffer.header.nlmsg_len) {
+      struct rtattr a;
+      memcpy(&a, link.buffer.bytes + at, sizeof(a));
+      if (a.rta_type == RTA_OIF) {
+        memcpy(&named,
+          link.buffer.bytes + at + gcu_source_align_(sizeof(a)),
+          sizeof(named));
+      }
+      at += gcu_source_align_(a.rta_len);
+    }
+  }
+
+  size_t answer() {
+    memset(link.buffer.bytes, 0, 128);
+    size_t at = gcu_source_align_(sizeof(struct nlmsghdr));
+    if (asked == RTM_GETROUTE) {
+      link.buffer.header.nlmsg_type = RTM_NEWROUTE;
+      at += gcu_source_align_(sizeof(struct rtmsg));
+      struct rtattr a;
+      a.rta_type = RTA_OIF;
+      a.rta_len = static_cast<unsigned short>(
+        gcu_source_align_(sizeof(a)) + sizeof(uint32_t));
+      uint32_t index = named ? named : 7;
+      memcpy(link.buffer.bytes + at, &a, sizeof(a));
+      memcpy(link.buffer.bytes + at + gcu_source_align_(sizeof(a)), &index,
+        sizeof(index));
+      at += gcu_source_align_(a.rta_len);
+    }
+    else if (asked == RTM_GETLINK) {
+      link.buffer.header.nlmsg_type = RTM_NEWLINK;
+      struct ifinfomsg info;
+      memset(&info, 0, sizeof(info));
+      info.ifi_type = static_cast<unsigned short>(type);
+      memcpy(link.buffer.bytes + at, &info, sizeof(info));
+      at += sizeof(info);
+    }
+    else {
+      link.buffer.header.nlmsg_type = NLMSG_DONE;
+    }
+    link.buffer.header.nlmsg_len = static_cast<uint32_t>(at);
+    return at;
+  }
+
+  GCU_Socket_Source describe(const GCU_Socket_Address & destination) {
+    GCU_Socket_Source entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.size = sizeof(entry);
+    entry.available = true;
+    entry.address = destination;
+    gcu_source_describe_(&link, &destination, &entry, 1);
+    return entry;
+  }
+};
+
+TEST_F(SocketSourceTest, ADestinationOutOfATunnelIsMarkedEncapsulated) {
+  auto kernel = std::make_unique<FakeKernel>(ARPHRD_SIT);
+  GCU_Socket_Source six = kernel->describe(address("2001:db8::1"));
+  EXPECT_EQ(7u, six.interface_index);
+  EXPECT_TRUE(six.flags & GCU_SOCKET_SOURCE_ENCAPSULATED);
+  // 6in4 carries no IPv4.
+  GCU_Socket_Source four = kernel->describe(address("192.0.2.1"));
+  EXPECT_FALSE(four.flags & GCU_SOCKET_SOURCE_ENCAPSULATED);
+}
+
+TEST_F(SocketSourceTest, ALinkLocalDestinationIsRoutedOutOfItsOwnInterface) {
+  auto kernel = std::make_unique<FakeKernel>(ARPHRD_ETHER);
+  GCU_Socket_Address a = address("fe80::1");
+  a.scope_id = 9;
+  EXPECT_EQ(9u, kernel->describe(a).interface_index);
+  EXPECT_EQ(7u, kernel->describe(address("2001:db8::1")).interface_index);
 }
 
 //
