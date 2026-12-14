@@ -464,33 +464,54 @@ static const unsigned char * gcu_source_bytes(
 }
 
 #ifdef __APPLE__
+/**
+ * Whether a gif or stf interface carries @p entry's IP version inside the
+ * other one.  stf is 6to4: IPv6 inside IPv4.  A gif tunnel runs over either,
+ * and says which by whether it has an IPv6 address for its outer source; a
+ * tunnel inside its own version is not a transition mechanism.
+ */
+static bool gcu_source_apple_crosses(
+  int inet6, const char * name, unsigned type, GCU_Socket_Family family) {
+  if (type == IFT_STF) {
+    return family == GCU_SOCKET_IPV6;
+  }
+  if (type != IFT_GIF || inet6 < 0) {
+    return false;
+  }
+  struct in6_ifreq outer;
+  memset(&outer, 0, sizeof(outer));
+  strncpy(outer.ifr_name, name, sizeof(outer.ifr_name) - 1);
+  bool outer_is_ipv6 = ioctl(inet6, SIOCGIFPSRCADDR_IN6, &outer) == 0;
+  return (family == GCU_SOCKET_IPV6) != outer_is_ipv6;
+}
+
 static void gcu_source_apple(const struct ifaddrs * all,
   const struct ifaddrs * holder, GCU_Socket_Source * entry) {
+  int fd = socket(AF_INET6, SOCK_DGRAM, 0);
   for (const struct ifaddrs * a = all; a; a = a->ifa_next) {
     if (a->ifa_addr && a->ifa_addr->sa_family == AF_LINK
         && !strcmp(a->ifa_name, holder->ifa_name)) {
       const struct sockaddr_dl * dl =
         (const struct sockaddr_dl *)(const void *)a->ifa_addr;
-      if (entry->address.family == GCU_SOCKET_IPV6
-          && (dl->sdl_type == IFT_GIF || dl->sdl_type == IFT_STF)) {
+      if (gcu_source_apple_crosses(
+            fd, holder->ifa_name, dl->sdl_type, entry->address.family)) {
         entry->flags |= GCU_SOCKET_SOURCE_ENCAPSULATED;
       }
     }
   }
-  if (entry->address.family != GCU_SOCKET_IPV6) {
-    return;
-  }
-  int fd = socket(AF_INET6, SOCK_DGRAM, 0);
   if (fd < 0) {
     return;
   }
-  struct in6_ifreq request;
-  memset(&request, 0, sizeof(request));
-  strncpy(request.ifr_name, holder->ifa_name, sizeof(request.ifr_name) - 1);
-  memcpy(&request.ifr_addr, holder->ifa_addr, sizeof(request.ifr_addr));
-  if (ioctl(fd, SIOCGIFAFLAG_IN6, &request) == 0
-      && (request.ifr_ifru.ifru_flags6 & IN6_IFF_DEPRECATED)) {
-    entry->flags |= GCU_SOCKET_SOURCE_DEPRECATED;
+  // An IPv4 address has no deprecated state (RFC 6724, section 3.2).
+  if (entry->address.family == GCU_SOCKET_IPV6) {
+    struct in6_ifreq request;
+    memset(&request, 0, sizeof(request));
+    strncpy(request.ifr_name, holder->ifa_name, sizeof(request.ifr_name) - 1);
+    memcpy(&request.ifr_addr, holder->ifa_addr, sizeof(request.ifr_addr));
+    if (ioctl(fd, SIOCGIFAFLAG_IN6, &request) == 0
+        && (request.ifr_ifru.ifru_flags6 & IN6_IFF_DEPRECATED)) {
+      entry->flags |= GCU_SOCKET_SOURCE_DEPRECATED;
+    }
   }
   close(fd);
 }
