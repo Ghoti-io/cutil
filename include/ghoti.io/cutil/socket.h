@@ -659,6 +659,10 @@ typedef struct GCU_Socket_Source {
  * | macOS   | yes            | yes    | yes        | no   | yes          |
  * | others  | yes            | yes    | no         | no   | no           |
  *
+ * The Linux row is what is built and tested.  The Windows row is compiled
+ * for Windows and has not been run there; the macOS row is what that code is
+ * written to do, and it has never been compiled for macOS.
+ *
  * @param destinations @p count addresses.
  * @param count How many.  0 is accepted and does nothing.
  * @param out @p count entries, each written on ::GCU_SOCKET_OK.
