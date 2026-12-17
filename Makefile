@@ -366,6 +366,7 @@ LIBOBJECTS := \
 	$(OBJ_DIR)/file.o \
 	$(OBJ_DIR)/filelock.o \
 	$(OBJ_DIR)/hash.o \
+	$(OBJ_DIR)/hex.o \
 	$(OBJ_DIR)/library.o \
 	$(OBJ_DIR)/loop.o \
 	$(OBJ_DIR)/managed-pool.o \
@@ -396,7 +397,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # coverage target does, because --coverage links the gcov runtime, whose
 # mangle_path check-symbols is right to reject in a shipping library and
 # wrong to reject in an instrumented one. Spelled as text's TEST_GATES is.
-TEST_GATES ?= check-symbols check-win32-parse check-win32-linkage check-clang check-rebuild check-stamps check-fiber-defects check-loop-defects check-network-defects check-thread-defects check-base64-defects check-utf-defects check-sanitizer-build
+TEST_GATES ?= check-symbols check-win32-parse check-win32-linkage check-clang check-rebuild check-stamps check-fiber-defects check-loop-defects check-network-defects check-thread-defects check-base64-defects check-hex-defects check-utf-defects check-sanitizer-build
 
 # Used by check-clang. Empty when clang is not installed, which that
 # target reports rather than failing over.
@@ -418,7 +419,7 @@ all: $(APP_DIR)/$(TARGET) ## Build the shared library
 # Dependency Inclusion
 ####################################################################
 # Compiler-generated .d files (see -MMD -MP -MF in compile commands).
-TEST_NAMES := test-macros test-type test-cond test-once test-rwlock test-error test-utf test-utf-n test-tls test-env test-library test-filelock test-atomic test-barrier test-mmap test-subprocess test-memory test-memory-inline test-hash test-mutex test-random test-semaphore test-string test-base64 test-thread test-vector test-array test-allocator test-safemath test-safemath-portable test-pool test-sequencer test-fiber test-socket test-socket-source test-loop test-clock test-resolver test-path test-file test-dir
+TEST_NAMES := test-macros test-type test-cond test-once test-rwlock test-error test-utf test-utf-n test-tls test-env test-library test-filelock test-atomic test-barrier test-mmap test-subprocess test-memory test-memory-inline test-hash test-mutex test-random test-semaphore test-string test-base64 test-hex test-thread test-vector test-array test-allocator test-safemath test-safemath-portable test-pool test-sequencer test-fiber test-socket test-socket-source test-loop test-clock test-resolver test-path test-file test-dir
 TEST_BINARIES := $(foreach t,$(TEST_NAMES),$(APP_DIR)/$(t)$(EXE_EXTENSION))
 TEST_DEPFILES := $(addprefix $(APP_DIR)/,$(TEST_NAMES:%=%.d))
 DEPFILES := $(LIBOBJECTS:.o=.d) $(TEST_DEPFILES)
@@ -793,6 +794,11 @@ $(APP_DIR)/test-base64$(EXE_EXTENSION): test/test-base64.cpp $(FLAGS_STAMP) | $(
 	@printf "\n### Compiling Base64 Test ###\n"
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(INCLUDE) -MMD -MP -MF $(APP_DIR)/test-base64.d -o $@ $< $(LDFLAGS) $(TESTFLAGS) $(CUTILLIBRARY)
+
+$(APP_DIR)/test-hex$(EXE_EXTENSION): test/test-hex.cpp $(FLAGS_STAMP) | $(APP_DIR)/$(TARGET)
+	@printf "\n### Compiling Hex Test ###\n"
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDE) -MMD -MP -MF $(APP_DIR)/test-hex.d -o $@ $< $(LDFLAGS) $(TESTFLAGS) $(CUTILLIBRARY)
 
 $(APP_DIR)/test-string$(EXE_EXTENSION): test/test-string.cpp $(FLAGS_STAMP) | $(APP_DIR)/$(TARGET)
 	@printf "\n### Compiling String Test ###\n"
@@ -1509,8 +1515,14 @@ FIBER_PLANT_LIBS := $(foreach p,$(FIBER_FP_PLANTS),$(APP_DIR)/plant-fiber-$(word
 .PHONY: check-base64-defects
 check-base64-defects: ## Plant each way the base64 codec can be wrong and require the tests to notice
 check-base64-defects: $(APP_DIR)/$(TARGET) $(FLAGS_STAMP)
-	@B64_CC='$(CC)' B64_CFLAGS='$(CFLAGS) $(INCLUDE)' B64_CXX='$(CXX)' B64_CXXFLAGS='$(CXXFLAGS)' \
-	 B64_LIBS='$(TESTFLAGS)' B64_WORK='$(BUILD_DIR)/base64-plants' python3 tools/check-base64-defects.py
+	@CODEC_CC='$(CC)' CODEC_CFLAGS='$(CFLAGS) $(INCLUDE)' CODEC_CXX='$(CXX)' CODEC_CXXFLAGS='$(CXXFLAGS)' \
+	 CODEC_LIBS='$(TESTFLAGS)' CODEC_WORK='$(BUILD_DIR)/base64-plants' python3 tools/check-codec-defects.py base64
+
+.PHONY: check-hex-defects
+check-hex-defects: ## Plant each way the hex codec can be wrong and require the tests to notice
+check-hex-defects: $(APP_DIR)/$(TARGET) $(FLAGS_STAMP)
+	@CODEC_CC='$(CC)' CODEC_CFLAGS='$(CFLAGS) $(INCLUDE)' CODEC_CXX='$(CXX)' CODEC_CXXFLAGS='$(CXXFLAGS)' \
+	 CODEC_LIBS='$(TESTFLAGS)' CODEC_WORK='$(BUILD_DIR)/hex-plants' python3 tools/check-codec-defects.py hex
 
 .PHONY: check-utf-defects
 check-utf-defects: ## Plant each way the length-delimited UTF conversions can be wrong and require the tests to notice
@@ -2087,6 +2099,24 @@ oracle-build: ## Build the pinned oracle images from their Containerfiles
 	docker build -t localhost/ghoti-cutil-oracle-prng:rand-0.10.3 \
 		-f tools/oracle/containers/prng/Containerfile \
 		tools/oracle
+	@printf "\n### Building the SpiderMonkey and JavaScriptCore oracle images ###\n"
+	docker build -t localhost/ghoti-cutil-oracle-spidermonkey:158.0.1 \
+		-f tools/oracle/containers/spidermonkey/Containerfile \
+		tools/oracle/containers/spidermonkey
+	docker build -t localhost/ghoti-cutil-oracle-jsc:2.54.3 \
+		-f tools/oracle/containers/jsc/Containerfile \
+		tools/oracle/containers/jsc
+
+$(APP_DIR)/codec-probe: tools/oracle/codec_probe.c $(APP_DIR)/$(TARGET) $(FLAGS_STAMP)
+	@printf "\n### Compiling the codec oracle probe ###\n"
+	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(CUTILLIBRARY)
+
+.PHONY: check-oracle-codec
+check-oracle-codec: ## Judge base64 and hex against V8, SpiderMonkey, and JavaScriptCore
+check-oracle-codec: $(APP_DIR)/codec-probe
+	@LD_LIBRARY_PATH="$(APP_DIR)" \
+		GHOTI_ORACLE_REQUIRED=1 python3 tools/oracle/oracle_run.py node,spidermonkey,jsc -- \
+		python3 tools/oracle/codec_diff.py $(APP_DIR)/codec-probe
 
 oracle-version: ## Print the references the random oracle would use
 	@GHOTI_ORACLE_REQUIRED=1 python3 tools/oracle/oracle_run.py java,pcg,xoshiro,mt -- true
@@ -2096,7 +2126,7 @@ $(APP_DIR)/random-words: examples/random_words.c $(APP_DIR)/$(TARGET) $(FLAGS_ST
 	$(CC) -std=c17 -Wall -Wextra -Werror $(INCLUDE) -o $@ $< $(LDFLAGS) $(CUTILLIBRARY)
 
 check-oracle: ## Judge the seeded generators against OpenJDK, Rust, pcg-c, and libstdc++
-check-oracle: $(APP_DIR)/random-words
+check-oracle: $(APP_DIR)/random-words check-oracle-codec
 	@LD_LIBRARY_PATH="$(APP_DIR)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
 		GHOTI_ORACLE_REQUIRED=1 python3 tools/oracle/oracle_run.py java,pcg,xoshiro,mt -- \
 		python3 tools/oracle/random_diff.py $(APP_DIR)/random-words

@@ -50,6 +50,11 @@ PROBE = {
     "pcg": (["pcg-version"], "pcg-c 83252d9c23df9c82ecb42210afed61a7b42402d7"),
     "xoshiro": (["xoshiro-version"], "rustc 1.85.1 rand 0.10.3"),
     "mt": (["mt-version"], "g++ 14.2.0 libstdc++ 14.2.0-19"),
+    # V8's version, not node's: the reference is the engine.
+    "node": (["node", "-e", "console.log('V8 ' + process.versions.v8)"], "V8 14.6.202.34-node.40"),
+    "spidermonkey": (["engine-version"], "SpiderMonkey JavaScript-C158.0.1"),
+    "jsc": (["sh", "-c", "dpkg-query -W -f='JavaScriptCore (WebKitGTK ${Version})\\n' libjavascriptcoregtk-bin"],
+            "JavaScriptCore (WebKitGTK 2.54.3"),
 }
 
 _pins = None

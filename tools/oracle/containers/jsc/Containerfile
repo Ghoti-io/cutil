@@ -1,0 +1,10 @@
+# JavaScriptCore, one of the three engines codec_diff.py asks: the `jsc` shell
+# of Debian's WebKitGTK package. The base is pinned by digest and the package by
+# full apt version. That pin stops resolving when the archive drops it, which
+# is the point: an unpinned install would silently move the oracle.
+
+FROM docker.io/library/debian:13-slim@sha256:7792b1f7702a86946cd518db72b6a407302c3e9bc1635634368b878189e8221c
+
+RUN apt-get update -qq \
+ && apt-get install -y --no-install-recommends libjavascriptcoregtk-bin=2.54.3-1~deb13u1 \
+ && rm -rf /var/lib/apt/lists/*

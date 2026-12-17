@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -320,6 +321,380 @@ TEST(Base64, PythonVectors) {
     rows++;
   }
   EXPECT_GT(rows, 200u);
+}
+
+// ---------------------------------------------------------------------------
+// GCU_Base64_Decoder
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// ECMA-262 17th edition, FromBase64, step by step, over code units. It shares nothing with the codec: it is the
+// judge for it. An error is `error`; `read` is meaningful only without one.
+struct Spec {
+  bool error = false;
+  size_t read = 0;
+  string bytes;
+};
+
+string spec_quantum(const string & chunk) {
+  uint32_t v = 0;
+  for (char c : chunk) {
+    v = (v << 6) | (uint32_t) (strchr(kStd, c) - kStd);
+  }
+  return string({(char) (v >> 16), (char) (v >> 8), (char) v});
+}
+
+bool spec_final(const string & chunk, bool throw_on_extra, string & bytes) {
+  string full = spec_quantum(chunk + (chunk.size() == 2 ? "AA" : "A"));
+  size_t keep = chunk.size() - 1;
+  if (throw_on_extra && full[keep] != 0) {
+    return false;
+  }
+  bytes += full.substr(0, keep);
+  return true;
+}
+
+Spec spec_decode(const u16string & s, bool url, GCU_Base64_Last_Chunk mode, size_t max_length) {
+  Spec r;
+  if (max_length == 0) {
+    return r;
+  }
+  size_t read = 0, index = 0, length = s.size();
+  string chunk;
+  auto fail = [&]() { r.error = true; r.read = read; return r; };
+  auto done = [&](size_t n) { r.read = n; return r; };
+  auto skip = [&]() {
+    while (index < length && (s[index] == 9 || s[index] == 10 || s[index] == 12 || s[index] == 13 || s[index] == 32)) {
+      index++;
+    }
+  };
+  for (;;) {
+    skip();
+    if (index == length) {
+      if (!chunk.empty()) {
+        if (mode == GCU_BASE64_LAST_CHUNK_STOP_BEFORE_PARTIAL) {
+          return done(read);
+        }
+        if (mode == GCU_BASE64_LAST_CHUNK_STRICT || chunk.size() == 1) {
+          return fail();
+        }
+        spec_final(chunk, false, r.bytes);
+      }
+      return done(length);
+    }
+    char16_t ch = s[index++];
+    if (ch == '=') {
+      if (chunk.size() < 2) {
+        return fail();
+      }
+      skip();
+      if (chunk.size() == 2) {
+        if (index == length) {
+          if (mode == GCU_BASE64_LAST_CHUNK_STOP_BEFORE_PARTIAL) {
+            return done(read);
+          }
+          return fail();
+        }
+        if (s[index] == '=') {
+          index++;
+          skip();
+        }
+      }
+      if (index < length) {
+        return fail();
+      }
+      if (!spec_final(chunk, mode == GCU_BASE64_LAST_CHUNK_STRICT, r.bytes)) {
+        return fail();
+      }
+      return done(length);
+    }
+    if (url) {
+      if (ch == '+' || ch == '/') {
+        return fail();
+      }
+      ch = ch == '-' ? u'+' : ch == '_' ? u'/' : ch;
+    }
+    if (ch == 0 || ch > 127 || !strchr(kStd, (char) ch)) {
+      return fail();
+    }
+    size_t remaining = max_length - r.bytes.size();
+    if ((remaining == 1 && chunk.size() == 2) || (remaining == 2 && chunk.size() == 3)) {
+      return done(read);
+    }
+    chunk += (char) ch;
+    if (chunk.size() == 4) {
+      r.bytes += spec_quantum(chunk);
+      chunk.clear();
+      read = index;
+      if (r.bytes.size() == max_length) {
+        return done(read);
+      }
+    }
+  }
+}
+
+struct Stepped {
+  GCU_Base64_Status status;
+  size_t read, written, error_offset;
+  string bytes;
+};
+
+// Run a decoder to its end. Every step is given exactly its stated output room, on the heap so that a sanitizer
+// sees one byte past it, and its work is held to the budget. `budget` of 0 means vary it.
+template <typename Unit>
+Stepped stepped(const Unit * in, size_t n, GCU_Base64_Alphabet alphabet, GCU_Base64_Last_Chunk mode, size_t cap,
+    size_t budget) {
+  GCU_Base64_Decoder d;
+  EXPECT_EQ(gcu_base64_decoder_init(&d, n, cap, alphabet, mode), GCU_BASE64_OK);
+  Stepped r;
+  size_t turn = 0, total = 0;
+  for (;;) {
+    size_t work = budget ? budget : 1 + (turn * 7 + n) % 6;
+    turn++;
+    vector<char> room(min(work, n) + 2, '\x7f');
+    size_t before = d.written;
+    if constexpr (sizeof(Unit) == 1) {
+      r.status = gcu_base64_decoder_step(&d, (const char *) in, room.data(), work);
+    } else {
+      r.status = gcu_base64_decoder_step_utf16(&d, (const uint16_t *) in, room.data(), work);
+    }
+    EXPECT_LE(d.work, work);
+    EXPECT_LE(d.written - before, min(work, n) + 2);
+    EXPECT_LE(d.written, cap);
+    total += d.work;
+    r.bytes.append(room.data(), d.written - before);
+    for (size_t i = d.written - before; i < room.size(); i++) {
+      EXPECT_EQ(room[i], '\x7f') << "stored more than it counted";
+    }
+    if (r.status != GCU_BASE64_MORE) {
+      break;
+    }
+    EXPECT_GT(d.work, 0u) << "a step made no progress";
+    if (turn > n + 2) {
+      ADD_FAILURE() << "does not finish";
+      break;
+    }
+  }
+  EXPECT_LE(total, n) << "examined a unit twice";
+  r.read = d.read;
+  r.written = d.written;
+  r.error_offset = d.error_offset;
+  return r;
+}
+
+void judge(const string & in, bool url, GCU_Base64_Last_Chunk mode, size_t cap, size_t budget) {
+  u16string wide(in.begin(), in.end());
+  Spec want = spec_decode(wide, url, mode, cap);
+  auto alphabet = url ? GCU_BASE64_ALPHABET_URL : GCU_BASE64_ALPHABET_STANDARD;
+  Stepped got = stepped(in.data(), in.size(), alphabet, mode, cap, budget);
+  string where = "'" + in + "' url " + to_string(url) + " mode " + to_string(mode) + " cap " + to_string(cap) +
+      " budget " + to_string(budget);
+  ASSERT_EQ(got.status != GCU_BASE64_OK, want.error) << where;
+  ASSERT_EQ(got.bytes, want.bytes) << where;
+  ASSERT_EQ(got.written, want.bytes.size()) << where;
+  ASSERT_EQ(got.read, want.read) << where;
+}
+
+}  // namespace
+
+TEST(Base64Decoder, EveryShortStringAgainstTheSpecification) {
+  // 'B' has a low bit set, so it leaves non-zero spare bits where 'A' leaves none.
+  const char alphabet[] = {'A', 'B', '/', '=', ' ', '!'};
+  const size_t k = sizeof alphabet;
+  for (size_t len = 0, count = 1; len <= 6; len++, count *= k) {
+    for (size_t code = 0; code < count; code++) {
+      string in;
+      for (size_t i = 0, c = code; i < len; i++, c /= k) {
+        in += alphabet[c % k];
+      }
+      for (int mode = 0; mode < GCU_BASE64_LAST_CHUNK_COUNT; mode++) {
+        for (size_t cap = 0; cap <= 5; cap++) {
+          judge(in, false, (GCU_Base64_Last_Chunk) mode, cap, (code + cap) % 2 ? 1 : 100);
+          if (HasFatalFailure()) {
+            return;
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(Base64Decoder, RandomStringsAgainstTheSpecification) {
+  const string pool = "AAABQgz09+/-_==  \t\n\f\r\v.\x80";
+  uint64_t state = 0x2545f4914f6cdd1dull;
+  auto next = [&state]() {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return state;
+  };
+  for (int round = 0; round < 60000; round++) {
+    size_t n = next() % 24;
+    string in;
+    for (size_t i = 0; i < n; i++) {
+      // Mostly letters, so that whole groups happen.
+      in += next() % 4 ? (char) ('A' + next() % 26) : pool[next() % pool.size()];
+    }
+    u16string wide;
+    for (unsigned char c : in) {
+      wide += c;
+    }
+    bool url = next() % 2;
+    auto mode = (GCU_Base64_Last_Chunk) (next() % GCU_BASE64_LAST_CHUNK_COUNT);
+    size_t cap = next() % 3 ? next() % 20 : SIZE_MAX;
+    judge(in, url, mode, cap, 0);
+    if (HasFatalFailure()) {
+      return;
+    }
+    auto alphabet = url ? GCU_BASE64_ALPHABET_URL : GCU_BASE64_ALPHABET_STANDARD;
+    Stepped a = stepped(in.data(), n, alphabet, mode, cap, SIZE_MAX);
+    Stepped b = stepped(wide.data(), n, alphabet, mode, cap, 0);
+    ASSERT_EQ(b.status, a.status) << in;
+    ASSERT_EQ(b.bytes, a.bytes) << in;
+    ASSERT_EQ(b.read, a.read) << in;
+    if (a.status != GCU_BASE64_OK) {
+      ASSERT_EQ(b.error_offset, a.error_offset) << in;
+    }
+  }
+}
+
+TEST(Base64Decoder, StatusesAndOffsets) {
+  const auto S = GCU_BASE64_LAST_CHUNK_STRICT, L = GCU_BASE64_LAST_CHUNK_LOOSE,
+      P = GCU_BASE64_LAST_CHUNK_STOP_BEFORE_PARTIAL;
+  struct {
+    const char * in;
+    GCU_Base64_Last_Chunk mode;
+    size_t cap;
+    GCU_Base64_Status status;
+    size_t read;
+    const char * bytes;
+    size_t offset;
+  } rows[] = {
+      {"Zm9vYmFy", L, 99, GCU_BASE64_OK, 8, "foobar", 0},
+      {"Zg= =", S, 99, GCU_BASE64_OK, 5, "f", 0},
+      {"Zm9v Zg", P, 99, GCU_BASE64_OK, 4, "foo", 0},
+      {"Zm9v Zg=", P, 99, GCU_BASE64_OK, 4, "foo", 0},
+      {"Zm9vZ", P, 99, GCU_BASE64_OK, 4, "foo", 0},
+      {"Zm9v ", P, 99, GCU_BASE64_OK, 5, "foo", 0},
+      {"Zh==", L, 99, GCU_BASE64_OK, 4, "f", 0},
+      {"Zh==", S, 99, GCU_BASE64_ERR_TRAILING_BITS, 0, "", 1},
+      {"Zh", L, 99, GCU_BASE64_OK, 2, "f", 0},
+      {"Zm9vZg", S, 99, GCU_BASE64_ERR_PADDING, 4, "foo", 6},
+      {"Zm9vZg=", L, 99, GCU_BASE64_ERR_PADDING, 4, "foo", 7},
+      {"Zm9vZ", L, 99, GCU_BASE64_ERR_LENGTH, 4, "foo", 5},
+      {"Zm9vZg===", L, 99, GCU_BASE64_ERR_PADDING, 4, "foo", 8},
+      {"Zm9vZm.9v", L, 99, GCU_BASE64_ERR_CHARACTER, 4, "foo", 6},
+      {"Zg==Zg==", L, 99, GCU_BASE64_ERR_PADDING, 0, "", 4},
+      // A full target stops the decode, and nothing after it is judged.
+      {"Zm9vYmFy!", L, 3, GCU_BASE64_OK, 4, "foo", 0},
+      {"Zm9vYmFy!", L, 5, GCU_BASE64_OK, 4, "foo", 0},
+      {"Zm9vYmFy", L, 2, GCU_BASE64_OK, 0, "", 0},
+      {"Zm9vYmE=", L, 5, GCU_BASE64_OK, 8, "fooba", 0},
+      {"!!!!", L, 0, GCU_BASE64_OK, 0, "", 0},
+  };
+  for (const auto & row : rows) {
+    for (size_t budget : {size_t(1), size_t(3), SIZE_MAX}) {
+      Stepped got = stepped(row.in, strlen(row.in), GCU_BASE64_ALPHABET_STANDARD, row.mode, row.cap, budget);
+      EXPECT_EQ(got.status, row.status) << row.in << " budget " << budget;
+      EXPECT_EQ(got.read, row.read) << row.in << " budget " << budget;
+      EXPECT_EQ(got.bytes, row.bytes) << row.in << " budget " << budget;
+      if (row.status != GCU_BASE64_OK) {
+        EXPECT_EQ(got.error_offset, row.offset) << row.in << " budget " << budget;
+      }
+    }
+  }
+  // A code unit whose low byte is in the alphabet is still not in it.
+  const uint16_t high[] = {'Z', 0x0141, 'v', 'v'};
+  Stepped got = stepped(high, 4, GCU_BASE64_ALPHABET_STANDARD, L, 99, SIZE_MAX);
+  EXPECT_EQ(got.status, GCU_BASE64_ERR_CHARACTER);
+  EXPECT_EQ(got.error_offset, 1u);
+}
+
+TEST(Base64Decoder, ALargeInputTakesTheStepsItsBudgetSays) {
+  const size_t n = size_t(1) << 20;
+  for (char fill : {'A', ' ', '='}) {
+    string in(n, fill);
+    GCU_Base64_Decoder d;
+    ASSERT_EQ(gcu_base64_decoder_init(&d, n, SIZE_MAX, GCU_BASE64_ALPHABET_STANDARD, GCU_BASE64_LAST_CHUNK_LOOSE),
+        GCU_BASE64_OK);
+    size_t steps = 0;
+    GCU_Base64_Status s;
+    do {
+      s = gcu_base64_decoder_step(&d, in.data(), NULL, 4096);
+      ASSERT_LE(d.work, 4096u);
+      steps++;
+    } while (s == GCU_BASE64_MORE && steps <= n);
+    if (fill == '=') {
+      EXPECT_EQ(s, GCU_BASE64_ERR_PADDING);
+      EXPECT_EQ(steps, 1u);
+    } else {
+      EXPECT_EQ(s, GCU_BASE64_OK) << fill;
+      EXPECT_EQ(steps, n / 4096) << fill;
+      EXPECT_EQ(d.written, fill == 'A' ? n / 4 * 3 : 0u);
+      EXPECT_EQ(d.read, n);
+    }
+  }
+}
+
+TEST(Base64Decoder, InPlaceAndAfterTheEnd) {
+  char buffer[] = "Zm9v YmFy Zg==";
+  GCU_Base64_Decoder d;
+  ASSERT_EQ(gcu_base64_decoder_init(&d, 14, 14, GCU_BASE64_ALPHABET_STANDARD, GCU_BASE64_LAST_CHUNK_STRICT),
+      GCU_BASE64_OK);
+  GCU_Base64_Status s;
+  do {
+    s = gcu_base64_decoder_step(&d, buffer, buffer + d.written, 1);
+  } while (s == GCU_BASE64_MORE);
+  ASSERT_EQ(s, GCU_BASE64_OK);
+  EXPECT_EQ(string(buffer, d.written), "foobarf");
+  EXPECT_EQ(gcu_base64_decoder_step(&d, buffer, NULL, 8), GCU_BASE64_OK);
+  EXPECT_EQ(d.work, 0u);
+  EXPECT_EQ(d.written, 7u);
+  EXPECT_EQ(d.read, 14u);
+
+  ASSERT_EQ(gcu_base64_decoder_init(&d, 1, 9, GCU_BASE64_ALPHABET_STANDARD, GCU_BASE64_LAST_CHUNK_LOOSE),
+      GCU_BASE64_OK);
+  EXPECT_EQ(gcu_base64_decoder_step(&d, "!", NULL, 8), GCU_BASE64_ERR_CHARACTER);
+  EXPECT_EQ(gcu_base64_decoder_step(&d, "A", NULL, 8), GCU_BASE64_ERR_CHARACTER);
+  EXPECT_EQ(d.work, 0u);
+}
+
+TEST(Base64Decoder, InvalidArguments) {
+  GCU_Base64_Decoder d;
+  const auto A = GCU_BASE64_ALPHABET_STANDARD;
+  const auto L = GCU_BASE64_LAST_CHUNK_LOOSE;
+  EXPECT_EQ(gcu_base64_decoder_init(NULL, 4, 4, A, L), GCU_BASE64_ERR_INVALID);
+  EXPECT_EQ(gcu_base64_decoder_init(&d, 4, 4, (GCU_Base64_Alphabet) 2, L), GCU_BASE64_ERR_INVALID);
+  EXPECT_EQ(gcu_base64_decoder_init(&d, 4, 4, A, (GCU_Base64_Last_Chunk) 3), GCU_BASE64_ERR_INVALID);
+  ASSERT_EQ(gcu_base64_decoder_init(&d, 4, 4, A, L), GCU_BASE64_OK);
+  const uint16_t wide[] = {'Z', 'm', '9', 'v'};
+  EXPECT_EQ(gcu_base64_decoder_step(NULL, "Zm9v", NULL, 8), GCU_BASE64_ERR_INVALID);
+  EXPECT_EQ(gcu_base64_decoder_step(&d, NULL, NULL, 8), GCU_BASE64_ERR_INVALID);
+  EXPECT_EQ(gcu_base64_decoder_step(&d, "Zm9v", NULL, 0), GCU_BASE64_ERR_INVALID);
+  EXPECT_EQ(gcu_base64_decoder_step_utf16(NULL, wide, NULL, 8), GCU_BASE64_ERR_INVALID);
+  EXPECT_EQ(gcu_base64_decoder_step_utf16(&d, NULL, NULL, 8), GCU_BASE64_ERR_INVALID);
+  EXPECT_EQ(gcu_base64_decoder_step_utf16(&d, wide, NULL, 0), GCU_BASE64_ERR_INVALID);
+  EXPECT_EQ(gcu_base64_decoder_step(&d, "Zm9v", NULL, 8), GCU_BASE64_OK);
+  EXPECT_EQ(d.written, 3u);
+}
+
+TEST(Base64, SlicesOfThreeBytesJoinToTheWhole) {
+  string in;
+  for (int i = 0; i < 301; i++) {
+    in += (char) (i * 37);
+  }
+  for (size_t n : {size_t(299), size_t(300), size_t(301)}) {
+    for (auto padding : {GCU_BASE64_ENCODE_PADDING_ALWAYS, GCU_BASE64_ENCODE_PADDING_NONE}) {
+      string whole = encode(in.substr(0, n), GCU_BASE64_ALPHABET_STANDARD, padding);
+      string joined;
+      for (size_t at = 0; at < n; at += 33) {
+        EXPECT_EQ(joined.size(), at / 3 * 4);
+        joined += encode(in.substr(at, min(size_t(33), n - at)), GCU_BASE64_ALPHABET_STANDARD, padding);
+      }
+      EXPECT_EQ(joined, whole) << n;
+    }
+  }
 }
 
 int main(int argc, char ** argv) {

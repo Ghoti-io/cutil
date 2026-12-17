@@ -1,0 +1,21 @@
+# SpiderMonkey, one of the three engines codec_diff.py asks: Mozilla's own
+# JavaScript shell for a release of Firefox, pinned by its SHA-256 from that
+# release's SHA256SUMS.
+
+FROM docker.io/library/debian:13-slim@sha256:7792b1f7702a86946cd518db72b6a407302c3e9bc1635634368b878189e8221c
+
+RUN apt-get update -qq \
+ && apt-get install -y --no-install-recommends ca-certificates curl unzip libstdc++6 \
+ && curl --fail --silent --show-error --location -o /tmp/jsshell.zip \
+      https://ftp.mozilla.org/pub/firefox/releases/158.0.1/jsshell/jsshell-linux-x86_64.zip \
+ && echo '6b9158af52a3e687eec10ccd600356a1cab7d6e45f91f3fec9efbbf0bd2c7494  /tmp/jsshell.zip' | sha256sum -c - \
+ && mkdir /opt/jsshell \
+ && unzip -q /tmp/jsshell.zip -d /opt/jsshell \
+ && rm /tmp/jsshell.zip \
+ && apt-get purge -y curl unzip \
+ && apt-get autoremove -y \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN printf '#!/bin/sh\nexec env LD_LIBRARY_PATH=/opt/jsshell /opt/jsshell/js "$@"\n' > /usr/local/bin/js \
+ && printf '#!/bin/sh\nprintf "SpiderMonkey "; exec js --version\n' > /usr/local/bin/engine-version \
+ && chmod +x /usr/local/bin/js /usr/local/bin/engine-version
