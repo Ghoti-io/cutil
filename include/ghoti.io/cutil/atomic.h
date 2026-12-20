@@ -51,7 +51,8 @@
  *
  * ## These are function calls
  *
- * The operation is lock-free; the call around it is not free. That is the
+ * The operation is lock-free (8-byte ones only where gcu_atomic_is_lock_free(8)
+ * says so); the call around it is not free. That is the
  * right trade for the uses above and the wrong one inside a hot loop, where
  * the platform's own intrinsics belong.
  *
@@ -266,13 +267,22 @@ GCU_ATOMIC_DECLARE_WIDTH(64)
 /**
  * Whether atomics of a width are lock-free.
  *
- * cutil does not build unless 1, 2, 4 and 8-byte atomics are always
- * lock-free on its target, so a working cutil answers true for exactly those.
+ * 1, 2 and 4-byte atomics are lock-free on every target cutil builds for. 8-byte
+ * atomics are too wherever the processor has them; where it has none (32-bit
+ * PowerPC is one) they take a lock inside cutil, and this answers false for 8.
  * A lock-free operation is one a thread stopped part-way through cannot leave
  * half done for another, which is what memory shared with a guest needs.
  *
+ * Where 8 bytes are locked, every `_u64` operation is still atomic, never torn
+ * and ordered at least as strongly as its name says, but only against the other
+ * `_u64` operations of cutil: an access to the same element made any other way
+ * (the compiler's `__atomic_*`, `<stdatomic.h>`, an 8-byte load by hand) does
+ * not take the lock. The operations are then not async-signal-safe, and a child
+ * of fork() must not use them if another thread may have been inside one.
+ *
  * @param width The width in bytes.
- * @return true for 1, 2, 4 and 8; false for any other width.
+ * @return true for 1, 2 and 4, and for 8 where 8 bytes are lock-free; false for
+ *   any other width.
  */
 GCU_API bool gcu_atomic_is_lock_free(size_t width);
 

@@ -87,8 +87,9 @@ which is what the hash tables expect as a key hash.
 
 **Threads.** `thread.h`, `mutex.h`, `rwlock.h`, `semaphore.h`, `cond.h`,
 `barrier.h`, `once.h`, `tls.h` and `atomic.h` are the primitives. `atomic.h`
-also has lock-free 8, 16, 32 and 64-bit operations on any aligned address,
-with relaxed, acquire and release orderings beside the sequentially
+also has lock-free 8, 16, 32 and 64-bit operations on any aligned address
+(64-bit ones take a lock inside cutil on a processor without them, such as
+32-bit PowerPC, and `gcu_atomic_is_lock_free(8)` says so), with relaxed, acquire and release orderings beside the sequentially
 consistent ones, and waiting on an address with notify (a futex on Linux,
 `WaitOnAddress` on Windows, a table of condition variables elsewhere). `pool.h`
 is a fixed set of worker threads. `sequencer.h` is a reorder buffer: work

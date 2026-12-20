@@ -34,6 +34,7 @@
 
 #include <ghoti.io/cutil/macros.h>
 #include <ghoti.io/cutil/atomic.h>
+#include <ghoti.io/cutil/mutex.h>
 
 #if defined(_MSC_VER) && !defined(__clang__)
 
@@ -381,19 +382,26 @@ void gcu_atomic_flag_clear(GCU_Atomic_Flag * flag) {
 // Fixed-width atomics on an address
 //-----------------------------------------------------------------------------
 
-// The build fails here, not at a consumer's first contended access, if a
-// width would need a lock on this target (AD-7: memory shared with a guest is
-// reached only through lock-free operations).
-// The compiler states it in macros (2: always lock-free), which an #if can
-// read; __atomic_always_lock_free() is not a constant expression to ISO C.
+// 1, 2 and 4 bytes must be lock-free: a target without them is refused. The
+// compiler states it in macros (2: always lock-free), which an #if can read;
+// __atomic_always_lock_free() is not a constant expression to ISO C.
 #if !defined(__GCC_ATOMIC_CHAR_LOCK_FREE) || __GCC_ATOMIC_CHAR_LOCK_FREE != 2 || \
     !defined(__GCC_ATOMIC_SHORT_LOCK_FREE) || __GCC_ATOMIC_SHORT_LOCK_FREE != 2 || \
-    !defined(__GCC_ATOMIC_INT_LOCK_FREE) || __GCC_ATOMIC_INT_LOCK_FREE != 2 || \
-    !defined(__GCC_ATOMIC_LLONG_LOCK_FREE) || __GCC_ATOMIC_LLONG_LOCK_FREE != 2
-#error "cutil needs 1, 2, 4 and 8-byte atomics that are always lock-free"
+    !defined(__GCC_ATOMIC_INT_LOCK_FREE) || __GCC_ATOMIC_INT_LOCK_FREE != 2
+#error "cutil needs 1, 2 and 4-byte atomics that are always lock-free"
 #endif
 _Static_assert(sizeof(char) == 1 && sizeof(short) == 2 && sizeof(int) == 4 &&
     sizeof(long long) == 8, "the lock-free macros name these widths");
+
+// 8 bytes are not lock-free everywhere (32-bit PowerPC has no instruction for
+// them). There the 64-bit operations take a lock. GCU_ATOMIC_FORCE_LOCKED_64
+// builds that arm on any target, for the test of it.
+#if defined(GCU_ATOMIC_FORCE_LOCKED_64) || \
+    !defined(__GCC_ATOMIC_LLONG_LOCK_FREE) || __GCC_ATOMIC_LLONG_LOCK_FREE != 2
+#define GCU_LOCKED_64 1
+#else
+#define GCU_LOCKED_64 0
+#endif
 
 #define GCU_FIXED_WIDTH(W) \
   uint##W##_t gcu_atomic_load_u##W(const uint##W##_t * address) { \
@@ -441,10 +449,125 @@ _Static_assert(sizeof(char) == 1 && sizeof(short) == 2 && sizeof(int) == 4 &&
 GCU_FIXED_WIDTH(8)
 GCU_FIXED_WIDTH(16)
 GCU_FIXED_WIDTH(32)
+
+#if !GCU_LOCKED_64
+
 GCU_FIXED_WIDTH(64)
 
+#else
+
+// The lock is chosen by the address, so that unrelated elements seldom share
+// one. Every 64-bit operation goes through it, the relaxed ones included, and
+// that is what makes each of them whole: a load cannot see half of a store.
+// The locks are initialised statically, so no operation can run before them.
+#define GCU_LOCKS 16u
+#ifdef _WIN32
+#define GCU_LOCK_INITIALIZER SRWLOCK_INIT
+#else
+#define GCU_LOCK_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+#endif
+#define GCU_FOUR_LOCKS GCU_LOCK_INITIALIZER, GCU_LOCK_INITIALIZER, \
+    GCU_LOCK_INITIALIZER, GCU_LOCK_INITIALIZER
+
+static GCU_MUTEX_T locks_64[GCU_LOCKS] = {
+    GCU_FOUR_LOCKS, GCU_FOUR_LOCKS, GCU_FOUR_LOCKS, GCU_FOUR_LOCKS};
+
+// The fences on each side put a locked operation into the one order of the
+// sequentially consistent ones: a lock alone is only an acquire and a release,
+// which would let a later load of another object pass the store.
+static GCU_MUTEX_T * lock_64(const uint64_t * address) {
+  GCU_MUTEX_T * lock = &locks_64[((uintptr_t)address >> 3) % GCU_LOCKS];
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  GCU_MUTEX_LOCK(*lock);
+  return lock;
+}
+
+static void unlock_64(GCU_MUTEX_T * lock) {
+  GCU_MUTEX_UNLOCK(*lock);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+// One read-modify-write under the lock: `before` is what was there, and the
+// value stored is `after`, an expression that may read it.
+#define GCU_LOCKED_UPDATE(after) \
+  GCU_MUTEX_T * lock = lock_64(address); \
+  uint64_t before = *address; \
+  *address = (after); \
+  unlock_64(lock); \
+  return before
+
+uint64_t gcu_atomic_load_u64(const uint64_t * address) {
+  GCU_MUTEX_T * lock = lock_64(address);
+  uint64_t value = *address;
+  unlock_64(lock);
+  return value;
+}
+
+void gcu_atomic_store_u64(uint64_t * address, uint64_t value) {
+  (void)gcu_atomic_exchange_u64(address, value);
+}
+
+uint64_t gcu_atomic_exchange_u64(uint64_t * address, uint64_t value) {
+  GCU_LOCKED_UPDATE(value);
+}
+
+uint64_t gcu_atomic_fetch_add_u64(uint64_t * address, uint64_t operand) {
+  GCU_LOCKED_UPDATE(before + operand);
+}
+
+uint64_t gcu_atomic_fetch_sub_u64(uint64_t * address, uint64_t operand) {
+  GCU_LOCKED_UPDATE(before - operand);
+}
+
+uint64_t gcu_atomic_fetch_and_u64(uint64_t * address, uint64_t operand) {
+  GCU_LOCKED_UPDATE(before & operand);
+}
+
+uint64_t gcu_atomic_fetch_or_u64(uint64_t * address, uint64_t operand) {
+  GCU_LOCKED_UPDATE(before | operand);
+}
+
+uint64_t gcu_atomic_fetch_xor_u64(uint64_t * address, uint64_t operand) {
+  GCU_LOCKED_UPDATE(before ^ operand);
+}
+
+bool gcu_atomic_compare_exchange_u64(uint64_t * address, uint64_t * expected,
+    uint64_t desired) {
+  GCU_MUTEX_T * lock = lock_64(address);
+  uint64_t found = *address;
+  bool equal = found == *expected;
+  if (equal) {
+    *address = desired;
+  }
+  unlock_64(lock);
+  if (!equal) {
+    *expected = found;
+  }
+  return equal;
+}
+
+// Taking and releasing a lock, with the fences, orders at least as much as any of these asks.
+uint64_t gcu_atomic_load_relaxed_u64(const uint64_t * address) {
+  return gcu_atomic_load_u64(address);
+}
+
+void gcu_atomic_store_relaxed_u64(uint64_t * address, uint64_t value) {
+  gcu_atomic_store_u64(address, value);
+}
+
+uint64_t gcu_atomic_load_acquire_u64(const uint64_t * address) {
+  return gcu_atomic_load_u64(address);
+}
+
+void gcu_atomic_store_release_u64(uint64_t * address, uint64_t value) {
+  gcu_atomic_store_u64(address, value);
+}
+
+#endif
+
 bool gcu_atomic_is_lock_free(size_t width) {
-  return width == 1 || width == 2 || width == 4 || width == 8;
+  return width == 1 || width == 2 || width == 4 ||
+      (width == 8 && !GCU_LOCKED_64);
 }
 
 #endif

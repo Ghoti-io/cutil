@@ -397,7 +397,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # coverage target does, because --coverage links the gcov runtime, whose
 # mangle_path check-symbols is right to reject in a shipping library and
 # wrong to reject in an instrumented one. Spelled as text's TEST_GATES is.
-TEST_GATES ?= check-symbols check-win32-parse check-win32-linkage check-clang check-rebuild check-stamps check-fiber-defects check-loop-defects check-network-defects check-thread-defects check-base64-defects check-hex-defects check-utf-defects check-sanitizer-build
+TEST_GATES ?= check-symbols check-win32-parse check-win32-linkage check-clang check-rebuild check-stamps check-fiber-defects check-loop-defects check-network-defects check-thread-defects check-base64-defects check-hex-defects check-utf-defects check-atomic-locked64 check-sanitizer-build
 
 # Used by check-clang. Empty when clang is not installed, which that
 # target reports rather than failing over.
@@ -1511,6 +1511,21 @@ endef
 $(eval $(call TSAN_FIBER_PLANT_RULE,no-tsan,NO_TSAN))
 
 FIBER_PLANT_LIBS := $(foreach p,$(FIBER_FP_PLANTS),$(APP_DIR)/plant-fiber-$(word 1,$(subst :, ,$(p)))/$(TARGET))
+
+# The arm of atomic.c that a target without 8-byte atomics builds (32-bit
+# PowerPC), forced on this one: atomic.c and atomic_wait.c are compiled with it
+# and linked ahead of the library, so the whole atomic test runs against the
+# locked 64-bit operations.
+
+.PHONY: check-atomic-locked64
+check-atomic-locked64: ## Run the atomic tests against the locked 64-bit arm of atomic.c
+check-atomic-locked64: $(APP_DIR)/$(TARGET) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD_DIR)/locked64
+	$(CC) $(CFLAGS) $(INCLUDE) -DGCU_ATOMIC_FORCE_LOCKED_64 -c src/atomic.c -o $(BUILD_DIR)/locked64/atomic.o $(OS_SPECIFIC_COMPILE_FLAGS)
+	$(CC) $(CFLAGS) $(INCLUDE) -DGCU_ATOMIC_FORCE_LOCKED_64 -c src/atomic_wait.c -o $(BUILD_DIR)/locked64/atomic_wait.o $(OS_SPECIFIC_COMPILE_FLAGS)
+	$(CXX) $(CXXFLAGS) $(INCLUDE) -DGCU_ATOMIC_FORCE_LOCKED_64 -o $(BUILD_DIR)/locked64/test-atomic$(EXE_EXTENSION) test/test-atomic.cpp \
+		$(BUILD_DIR)/locked64/atomic.o $(BUILD_DIR)/locked64/atomic_wait.o $(LDFLAGS) $(TESTFLAGS) $(CUTILLIBRARY)
+	@env LD_LIBRARY_PATH="$(APP_DIR)" $(BUILD_DIR)/locked64/test-atomic$(EXE_EXTENSION) --gtest_brief=1
 
 .PHONY: check-base64-defects
 check-base64-defects: ## Plant each way the base64 codec can be wrong and require the tests to notice

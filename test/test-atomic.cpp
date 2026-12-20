@@ -405,7 +405,14 @@ TEST(AtomicFixed, TheFourWidthsAndNoOthersAreLockFree) {
   EXPECT_TRUE(gcu_atomic_is_lock_free(1));
   EXPECT_TRUE(gcu_atomic_is_lock_free(2));
   EXPECT_TRUE(gcu_atomic_is_lock_free(4));
+  // 8 bytes are lock-free only where the target has them; check-atomic-locked64
+  // builds the other arm, and a 32-bit PowerPC build is one by itself.
+#if defined(GCU_ATOMIC_FORCE_LOCKED_64) || \
+    (defined(__GCC_ATOMIC_LLONG_LOCK_FREE) && __GCC_ATOMIC_LLONG_LOCK_FREE != 2)
+  EXPECT_FALSE(gcu_atomic_is_lock_free(8));
+#else
   EXPECT_TRUE(gcu_atomic_is_lock_free(8));
+#endif
   EXPECT_FALSE(gcu_atomic_is_lock_free(0));
   EXPECT_FALSE(gcu_atomic_is_lock_free(3));
   EXPECT_FALSE(gcu_atomic_is_lock_free(16));
