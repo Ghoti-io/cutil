@@ -734,7 +734,7 @@ list of things genuinely decided against.
 
 ## 16. Testing
 
-`test/test-file.cpp`, 82 tests, and `test/test-dir.cpp`, 17.  Both clean under
+`test/test-file.cpp`, 83 tests, and `test/test-dir.cpp`, 17.  Both clean under
 ASan+UBSan and under Valgrind with `--leak-check=full`.  The matcher's tests
 live with the rest of the path work.
 

@@ -38,6 +38,7 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ghoti.io/cutil/file.h>
@@ -176,10 +177,12 @@ GCU_File_Result gcu_file_read(const char * path, size_t max_bytes,
 
   // One byte over the limit is enough to know the file exceeds it, so a
   // limited read never holds more than it is allowed to plus that byte.  The
-  // extra byte on top is the NUL, which is not part of the content.
+  // extra byte on top is the NUL, which is not part of the content.  A limit
+  // within two bytes of SIZE_MAX has no room for them: the sum would wrap to a
+  // ceiling of one, which refuses every file, or of zero, which means none.
   size_t ceiling = 0;
   if (max_bytes != GCU_FILE_UNLIMITED) {
-    ceiling = max_bytes + 2;
+    ceiling = max_bytes > SIZE_MAX - 2 ? SIZE_MAX : max_bytes + 2;
   }
 
   size_t capacity = GCU_FILE_CHUNK;

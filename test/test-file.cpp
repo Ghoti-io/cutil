@@ -7,6 +7,7 @@
  */
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -225,6 +226,23 @@ TEST_F(Scratch, ReadRefusesAFileOverTheLimitRatherThanTruncating) {
   EXPECT_EQ(GCU_FILE_ERR_LIMIT,
       gcu_file_read(at("f").c_str(), 5, nullptr, &data, &len));
   EXPECT_EQ(nullptr, data);
+}
+
+// The limit a caller gives for "as much as fits in memory".  Room for one byte
+// too many and a NUL is added to it, which must not wrap.
+TEST_F(Scratch, ALimitAtTheTopOfSizeTRefusesNothing) {
+  const string body(100000, 'x');
+  put(at("big"), body);
+  put(at("none"), "");
+  for (size_t limit : {SIZE_MAX, SIZE_MAX - 1, SIZE_MAX - 2}) {
+    SCOPED_TRACE("SIZE_MAX - " + to_string(SIZE_MAX - limit));
+    Read big(at("big"), limit);
+    EXPECT_EQ(GCU_FILE_OK, big.result);
+    EXPECT_EQ(body, big.str());
+    Read none(at("none"), limit);
+    EXPECT_EQ(GCU_FILE_OK, none.result);
+    EXPECT_EQ(0u, none.len);
+  }
 }
 
 TEST_F(Scratch, ReadAcceptsAFileExactlyAtTheLimit) {
