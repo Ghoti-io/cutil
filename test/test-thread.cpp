@@ -183,8 +183,10 @@ TEST(Thread, NameFunctions) {
 
 TEST(Thread, DetachSucceedsAndIsReported) {
   // Held running, so that its record is still there to ask:  a detached
-  // thread that has finished is forgotten (see the tests below).
-  thread_status status;
+  // thread that has finished is forgotten (see the tests below).  Static,
+  // because nothing can wait for a detached thread:  it may still be reading
+  // this after the test has returned.
+  static thread_status status;
   status.is_running = false;
   status.run = true;
   GCU_Thread thread;
