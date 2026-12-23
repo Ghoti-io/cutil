@@ -192,15 +192,19 @@ TEST(Atomic, TheContentionTestCanDetectALostUpdate) {
   // slice boundary falls in that window only occasionally. Measured: 0
   // failures in 60 runs on an idle machine, 2 in 30 with all 12 cores
   // saturated. A single attempt is a bet on the scheduler, and losing it
-  // reads as a defect in the atomics.
+  // reads as a defect in the atomics. Eight attempts were still over in a
+  // tenth of a second and lost it in 5 runs of 80 on a loaded machine, so
+  // what is bounded is the time: an idle machine stops at the first attempt.
   //
   // The window is deliberately NOT widened to make a loss more likely. This
   // is a control for the test above, so it has to contend the same way that
   // test does; a control with an easier shape would pass while telling you
   // nothing about the shape you care about.
-  constexpr int kAttempts = 8;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   int32_t total = 0;
-  for (int attempt = 0; attempt < kAttempts; ++attempt) {
+  int attempts = 0;
+  do {
+    ++attempts;
     gcu_atomic_int_init(&unsafe_counter, 0);
     GCU_Thread t[kThreads];
     for (int i = 0; i < kThreads; ++i) {
@@ -213,8 +217,8 @@ TEST(Atomic, TheContentionTestCanDetectALostUpdate) {
     if (total < kThreads * kPerThread) {
       return;
     }
-  }
-  FAIL() << "load-then-store lost nothing in " << kAttempts << " attempts, so "
+  } while (std::chrono::steady_clock::now() < deadline);
+  FAIL() << "load-then-store lost nothing in " << attempts << " attempts, so "
             "the threads never ran concurrently and the atomic test above is "
             "not exercising anything (last total " << total << " of "
          << (kThreads * kPerThread) << ")";
