@@ -1535,3 +1535,56 @@ GCU_File_Result gcu_file_set_mode(const char * path, uint32_t mode) {
   return GCU_FILE_OK;
 #endif
 }
+
+GCU_File_Result gcu_file_set_mtime(const char * path, int64_t mtime_ns) {
+  if (!path) {
+    return GCU_FILE_ERR_INVALID;
+  }
+#ifdef _WIN32
+  wchar_t * wide = gcu_path_internal_to_wide(NULL, path);
+  if (!wide) {
+    return GCU_FILE_ERR_OOM;
+  }
+  /* Backup semantics is what opens a directory, and the reparse point flag
+   * what opens a link rather than its target. */
+  HANDLE handle = CreateFileW(wide, FILE_WRITE_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+      OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  DWORD err = GetLastError();
+  gcu_allocator_free(NULL, wide);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return file_result_from_win32(err);
+  }
+  /* Ticks of 100 ns from 1601, rounded down. The earliest time an int64_t of
+   * nanoseconds holds is in 1677, so the sum is never negative. */
+  int64_t ticks = mtime_ns / 100 - (mtime_ns % 100 < 0 ? 1 : 0);
+  uint64_t since_1601 = (uint64_t)(ticks + 116444736000000000LL);
+  FILETIME when;
+  when.dwLowDateTime = (DWORD)(since_1601 & 0xFFFFFFFFu);
+  when.dwHighDateTime = (DWORD)(since_1601 >> 32);
+  BOOL ok = SetFileTime(handle, NULL, NULL, &when);
+  err = GetLastError();
+  CloseHandle(handle);
+  return ok ? GCU_FILE_OK : file_result_from_win32(err);
+#else
+  struct timespec times[2];
+  memset(times, 0, sizeof(times));
+  times[0].tv_nsec = UTIME_OMIT;
+  int64_t seconds = mtime_ns / 1000000000;
+  int64_t rest = mtime_ns % 1000000000;
+  if (rest < 0) {
+    seconds -= 1;
+    rest += 1000000000;
+  }
+  times[1].tv_sec = (time_t)seconds;
+  if ((int64_t)times[1].tv_sec != seconds) {
+    return GCU_FILE_ERR_INVALID; // a 32-bit time_t, and a date past 2038
+  }
+  times[1].tv_nsec = (long)rest;
+  if (utimensat(AT_FDCWD, path, times, AT_SYMLINK_NOFOLLOW) != 0) {
+    return gcu_file_internal_from_errno(errno);
+  }
+  return GCU_FILE_OK;
+#endif
+}

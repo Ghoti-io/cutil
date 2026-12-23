@@ -726,10 +726,15 @@ list of things genuinely decided against.
   link would have been. `gcu_file_set_mode()` is the same shape for a Unix
   mode, which does not apply there: the error is real, and a missing path is
   still `GCU_FILE_ERR_NOT_FOUND` so the two are not one answer.
+- **`gcu_file_set_mtime()` changes the link, not its target.** What needs it is
+  a program restoring a tree, and following would put an archive's date on
+  whatever a link names. It leaves the access time as it was, works on a
+  directory, and exists on both platforms because the value
+  `GCU_File_Info.mtime_ns` reports does.
 
 ## 16. Testing
 
-`test/test-file.cpp`, 72 tests, and `test/test-dir.cpp`, 17.  Both clean under
+`test/test-file.cpp`, 82 tests, and `test/test-dir.cpp`, 17.  Both clean under
 ASan+UBSan and under Valgrind with `--leak-check=full`.  The matcher's tests
 live with the rest of the path work.
 

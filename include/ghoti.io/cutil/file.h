@@ -833,6 +833,32 @@ GCU_API GCU_File_Result gcu_file_hardlink(const char * existing,
  */
 GCU_API GCU_File_Result gcu_file_set_mode(const char * path, uint32_t mode);
 
+/**
+ * Set the last modification time of a path.
+ *
+ * The value is what ::GCU_File_Info.mtime_ns reports, so a time read from one
+ * file can be given to another. The filesystem keeps it at its own
+ * resolution, and one that cannot hold a date stores the nearest it can. The
+ * last access time is not changed.
+ *
+ * **It does not follow a symbolic link**, unlike ::gcu_file_set_mode(): the
+ * time lands on the link. A program restoring a tree can then restore the
+ * link's own time, and a link planted in its way does not have the time of
+ * whatever it names changed. A platform or filesystem that cannot set a link's
+ * time is ::GCU_FILE_ERR_IO.
+ *
+ * Writing to a file, or creating a name in a directory, sets the time again,
+ * so this is the last thing to do to either.
+ *
+ * @param path The file, directory or symbolic link to change.
+ * @param mtime_ns Nanoseconds since 1970-01-01T00:00:00Z, negative for
+ *   earlier.
+ * @return ::GCU_FILE_OK, ::GCU_FILE_ERR_INVALID, ::GCU_FILE_ERR_NOT_FOUND,
+ *   ::GCU_FILE_ERR_OOM, ::GCU_FILE_ERR_ACCESS or ::GCU_FILE_ERR_IO.
+ */
+GCU_API GCU_File_Result gcu_file_set_mtime(const char * path,
+  int64_t mtime_ns);
+
 #ifdef __cplusplus
 }
 #endif

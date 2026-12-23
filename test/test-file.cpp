@@ -13,12 +13,12 @@
 #include <vector>
 #include <sys/stat.h>
 #include <gtest/gtest.h>
+#include <ghoti.io/cutil/dir.h>
 #include <ghoti.io/cutil/file.h>
 #include <ghoti.io/cutil/path.h>
 
 #ifdef _WIN32
 #include <windows.h>
-#include <ghoti.io/cutil/dir.h>
 #else
 #include <dirent.h>
 #include <stdlib.h>
@@ -1523,6 +1523,64 @@ TEST_F(Scratch, SetModeAndSymlinkDoNotApplyAndDoNotPretendTo) {
   EXPECT_EQ(GCU_FILE_ERR_ACCESS,
       gcu_file_symlink("target", at("link").c_str()));
   EXPECT_FALSE(gcu_file_exists(at("link").c_str()));
+}
+#endif
+
+// Both platforms, a file and a directory. The times are multiples of 100 ns,
+// which is as fine as NTFS keeps.
+TEST_F(Scratch, SetMtimeIsReadBack) {
+  put(at("f"), "same-bytes");
+  ASSERT_EQ(GCU_FILE_OK, gcu_dir_create(at("d").c_str()));
+  const int64_t times[] = {
+      981173106123456700, // 2001-02-03T04:05:06.1234567Z
+      0,
+      -86399999999900, // a fraction before 1970, which rounds down
+      1500000001000000000,
+  };
+  for (const char * name : {"f", "d"}) {
+    for (int64_t when : times) {
+      ASSERT_EQ(GCU_FILE_OK, gcu_file_set_mtime(at(name).c_str(), when));
+      GCU_File_Info info;
+      ASSERT_EQ(GCU_FILE_OK, gcu_file_stat(at(name).c_str(), &info));
+      EXPECT_EQ(when, info.mtime_ns) << name;
+    }
+  }
+  void * data = nullptr;
+  size_t got = 0;
+  ASSERT_EQ(GCU_FILE_OK,
+      gcu_file_read(at("f").c_str(), GCU_FILE_UNLIMITED, nullptr, &data, &got));
+  EXPECT_EQ(string("same-bytes"), string((char *)data, got));
+  gcu_file_free(nullptr, data);
+
+  EXPECT_EQ(GCU_FILE_ERR_INVALID, gcu_file_set_mtime(nullptr, 0));
+  EXPECT_EQ(GCU_FILE_ERR_NOT_FOUND,
+      gcu_file_set_mtime(at("missing").c_str(), 0));
+}
+
+#ifndef _WIN32
+TEST_F(Scratch, SetMtimeChangesTheLinkAndNotItsTargetOrTheAccessTime) {
+  put(at("target"), "x");
+  ASSERT_EQ(GCU_FILE_OK, gcu_file_symlink("target", at("via").c_str()));
+  ASSERT_EQ(GCU_FILE_OK, gcu_file_symlink("nowhere", at("loose").c_str()));
+  struct stat before;
+  ASSERT_EQ(0, stat(at("target").c_str(), &before));
+
+  const int64_t when = 1000000000000000000;
+  ASSERT_EQ(GCU_FILE_OK, gcu_file_set_mtime(at("via").c_str(), when));
+  ASSERT_EQ(GCU_FILE_OK, gcu_file_set_mtime(at("loose").c_str(), when));
+  struct stat after;
+  ASSERT_EQ(0, stat(at("target").c_str(), &after));
+  EXPECT_EQ(before.st_mtime, after.st_mtime);
+  for (const char * name : {"via", "loose"}) {
+    GCU_File_Info info;
+    ASSERT_EQ(GCU_FILE_OK, gcu_file_stat_link(at(name).c_str(), &info));
+    EXPECT_EQ(when, info.mtime_ns) << name;
+  }
+
+  ASSERT_EQ(GCU_FILE_OK, gcu_file_set_mtime(at("target").c_str(), when));
+  ASSERT_EQ(0, stat(at("target").c_str(), &after));
+  EXPECT_EQ(when / 1000000000, after.st_mtime);
+  EXPECT_EQ(before.st_atime, after.st_atime);
 }
 #endif
 

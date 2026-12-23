@@ -185,6 +185,7 @@
 #define gcu_file_identity GHOTIIO_CUTIL(gcu_file_identity)
 #define gcu_file_read_link GHOTIIO_CUTIL(gcu_file_read_link)
 #define gcu_file_set_mode GHOTIIO_CUTIL(gcu_file_set_mode)
+#define gcu_file_set_mtime GHOTIIO_CUTIL(gcu_file_set_mtime)
 #define gcu_file_symlink GHOTIIO_CUTIL(gcu_file_symlink)
 #define GCU_Hash16 GHOTIIO_CUTIL(GCU_Hash16)
 #define GCU_Hash16_Cell GHOTIIO_CUTIL(GCU_Hash16_Cell)
