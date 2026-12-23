@@ -570,6 +570,13 @@ TEST_F(ResolverTest, EachFamilysAnswerArrivesWhileTheOtherIsStillHeld) {
 //
 
 #ifdef __linux__
+// ThreadSanitizer runs a thread of its own from the first pthread_create on.
+#ifdef __SANITIZE_THREAD__
+constexpr int kThreadsAtRest = 2;
+#else
+constexpr int kThreadsAtRest = 1;
+#endif
+
 /** The threads in this process, from the kernel's own list. */
 static int processThreads() {
   int count = 0;
@@ -591,11 +598,11 @@ TEST_F(ResolverTest, NoMoreThreadsThanPlacesAndNoneKeptOnceTheWorkIsDone) {
   // have returned; the baseline is taken once they have (this program starts
   // no other thread of its own).
   auto settled = steady_clock::now() + seconds(10);
-  while (processThreads() != 1 && steady_clock::now() < settled) {
+  while (processThreads() != kThreadsAtRest && steady_clock::now() < settled) {
     this_thread::sleep_for(milliseconds(2));
   }
   int baseline = processThreads();
-  ASSERT_EQ(1, baseline) << "threads left over from earlier tests";
+  ASSERT_EQ(kThreadsAtRest, baseline) << "threads left over from earlier tests";
   ASSERT_NO_FATAL_FAILURE(scripted(3, 16));
   script.closed = true;
   Look looks[13];
