@@ -91,8 +91,8 @@ left out (`GCU_FIBER_PLANT_NO_MXCSR`, `GCU_FIBER_PLANT_NO_X87CW` compiled into
 the Windows arm).  On Windows arm64, which has no such code and was not
 built, the flag is passed and nothing has measured whether it is enough.
 
-All of this was run under wine, which is not Windows.  The ledger entry is in
-`notes/suite/WINDOWS-TODO.md`.
+All of this was run under wine, which is not Windows.  Nothing here has been run
+on a Windows machine yet.
 
 ### 2.3 Guard pages
 

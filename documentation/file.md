@@ -137,9 +137,8 @@ caller ignores it.  `ReadKeepsEmbeddedNulBytes` checks that the added
 terminator is not confused with content, since the length is what delimits the
 data and the NUL is only a convenience.
 
-`max_bytes` is a promise and not a truncation, in the same sense as section 5
-of `CONVENTIONS.md`.  A file over the limit yields `GCU_FILE_ERR_LIMIT` and
-nothing is allocated.  The read never holds more than one byte over the limit
+`max_bytes` is a promise and not a truncation.  A file over the limit yields
+`GCU_FILE_ERR_LIMIT` and hands back nothing.  The read never holds more than one byte over the limit
 while discovering this, which is the byte that proves the file is too big.
 
 ## 4. The handle, and the bug it makes impossible
@@ -703,8 +702,7 @@ has never heard of them.  A successful workaround, like `cjelly`'s in section
 9, looks exactly like an absence of demand.  What follows is meant to be the
 list of things genuinely decided against.
 
-- **No parser streams.**  Section 5 of `CONVENTIONS.md` gives parsing libraries
-  their own `<PREFIX>_Stream`, with pull semantics, pushback and an incremental
+- **No parser streams.**  The Ghoti.io parsing libraries each have their own `<PREFIX>_Stream`, with pull semantics, pushback and an incremental
   contract.  `gcu_file_open()` is not that and does not try to be:  it is a
   file, not a parse.
 - **No recursive delete.**  Section 11 says why:  it is the operation most
