@@ -137,7 +137,58 @@ CC := cc
 # GHOTIIO_CUTIL_TEST_BUILD would export internals for testing (checked by
 # GCU_INTERNAL_API); it is deliberately not set here, so the shipped library
 # exports its public API and nothing else.
-CFLAGS := -pedantic-errors -Wall -Wextra -Werror -Wno-error=unused-function -Wfatal-errors -std=c17 $(LFS_FLAGS) $(OPT_CFLAGS) -g -fvisibility=hidden -DGHOTIIO_CUTIL_BUILD $(EXTRA_CFLAGS)
+BASE_CFLAGS := -pedantic-errors -Wall -Wextra -Werror -Wno-error=unused-function -Wfatal-errors -std=c17 $(LFS_FLAGS) $(OPT_CFLAGS) -g -fvisibility=hidden -DGHOTIIO_CUTIL_BUILD
+
+# Hardening. Every library in the suite loads this one, the ones that read from
+# a network included.
+#
+# gcu_flag_ok answers with the flags it was given if this compiler takes them, and
+# with nothing if not. It asks the way the library is compiled, because an
+# easier question gets a yes that the build then takes back:
+#   - with the library's own flags, -Werror among them. Clang takes
+#     -fstack-clash-protection for macOS and Windows with only a warning that it
+#     did nothing, and that warning would stop the build at its first object;
+#   - on a source that includes a C library header. Only those read
+#     _FORTIFY_SOURCE, and glibc warns of level 3 under a compiler older than
+#     GCC 12, where the answer has to be no for level 2 to be asked about.
+# --coverage is left out, since it would write its notes file beside /dev/null.
+# The source shows its array to another function, or clang does without it.
+# \043 is a number sign: make versions differ on how one is quoted here.
+HARDEN_PROBE_CFLAGS := $(BASE_CFLAGS) $(filter-out --coverage -fprofile%,$(EXTRA_CFLAGS))
+HARDEN_PROBE_SOURCE := \043include <string.h>\n\
+void gcu_harden_seen(char * copy);\n\
+void gcu_harden_probe(char * into, const char * from, size_t n);\n\
+void gcu_harden_probe(char * into, const char * from, size_t n) {\n\
+  char copy[1 << 18];\n  memcpy(copy, from, n);\n  gcu_harden_seen(copy);\n\
+  memcpy(into, copy, n);\n}\n
+gcu_flag_ok = $(shell printf '$(HARDEN_PROBE_SOURCE)' | \
+	$(CC) $(HARDEN_PROBE_CFLAGS) $(1) -x c -c -o /dev/null - >/dev/null 2>&1 && printf '%s' '$(1)')
+HARDEN_CFLAGS := $(call gcu_flag_ok,-fstack-protector-strong) \
+	$(call gcu_flag_ok,-fstack-clash-protection) \
+	$(call gcu_flag_ok,-fcf-protection=full)
+# _FORTIFY_SOURCE does nothing at -O0, whatever asked for that (a debug build,
+# coverage), and some C libraries warn of it there. A sanitizer checks the C
+# library's calls itself, and knows them by their ordinary names.
+ifneq ($(lastword $(filter -O%,$(HARDEN_PROBE_CFLAGS))),-O0)
+ifeq ($(filter -fsanitize=%,$(HARDEN_PROBE_CFLAGS)),)
+HARDEN_CFLAGS += $(or \
+	$(call gcu_flag_ok,-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3), \
+	$(call gcu_flag_ok,-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2))
+endif
+endif
+
+CFLAGS := $(BASE_CFLAGS) $(HARDEN_CFLAGS) $(EXTRA_CFLAGS)
+
+# fiber.c switches stacks and then returns into the new one, which a shadow stack
+# does not allow. -fcf-protection=full would have the object say that it does,
+# the linker would say so for the library, and where shadow stacks are enforced
+# the first switch would fault. The branch half alone makes no such claim, and
+# then neither does the library, which keeps them off in a process that loads it.
+# It is said even where the compiler turns full on by itself, as some
+# distributions' do; fiber.c refuses to compile without it.
+# "none" comes first because GCC adds the values up: full and then branch is full.
+FIBER_CFLAGS := $(call gcu_flag_ok,-fcf-protection=none -fcf-protection=branch)
+FILE_CFLAGS = $(if $(filter %/fiber.o,$@),$(FIBER_CFLAGS))
 # -DGHOTIIO_CUTIL_ENABLE_MEMORY_DEBUG
 LDFLAGS := -L /usr/lib -lstdc++ -lm $(EXTRA_LDFLAGS)
 
@@ -289,6 +340,14 @@ ifeq ($(OS_NAME), Windows)
 LDFLAGS += -luserenv -lbcrypt -lws2_32 -lmswsock -lsynchronization -liphlpapi
 endif
 
+# Resolve every symbol when the library is loaded, and then make the table of
+# them read-only. Left to the first call of each, the table stays writable for
+# as long as the process runs.
+ifeq ($(OS_NAME), Linux)
+HARDEN_LDFLAGS := -Wl,-z,relro,-z,now
+LDFLAGS += $(HARDEN_LDFLAGS)
+endif
+
 # ---------------------------------------------------------------------------
 # Installation prefix
 #
@@ -397,7 +456,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # coverage target does, because --coverage links the gcov runtime, whose
 # mangle_path check-symbols is right to reject in a shipping library and
 # wrong to reject in an instrumented one. Spelled as text's TEST_GATES is.
-TEST_GATES ?= check-symbols check-win32-parse check-win32-linkage check-clang check-rebuild check-stamps check-fiber-defects check-loop-defects check-network-defects check-thread-defects check-base64-defects check-hex-defects check-utf-defects check-atomic-locked64 check-sanitizer-build
+TEST_GATES ?= check-symbols check-harden check-win32-parse check-win32-linkage check-clang check-rebuild check-stamps check-fiber-defects check-loop-defects check-network-defects check-thread-defects check-base64-defects check-hex-defects check-utf-defects check-atomic-locked64 check-sanitizer-build
 
 # Used by check-clang. Empty when clang is not installed, which that
 # target reports rather than failing over.
@@ -532,7 +591,7 @@ $(BUILD_DIR)/include/$(SUITE)/$(PROJECT)/float.h: \
 $(OBJ_DIR)/%.o: src/%.c $(FLAGS_STAMP) | $(BUILD_DIR)/include/$(SUITE)/$(PROJECT)/float.h $(BUILD_DIR)/include/$(SUITE)/$(PROJECT)/libver_gen.h
 	@printf "\n### Compiling $@ ###\n"
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(INCLUDE) -c $< -MMD -MP -MF $(@:.o=.d) -o $@ $(OS_SPECIFIC_COMPILE_FLAGS)
+	$(CC) $(CFLAGS) $(FILE_CFLAGS) $(INCLUDE) -c $< -MMD -MP -MF $(@:.o=.d) -o $@ $(OS_SPECIFIC_COMPILE_FLAGS)
 
 # Extra source dependencies not seen by the compiler (included via macros).
 $(OBJ_DIR)/hash.o: src/hash.template.c
@@ -845,7 +904,7 @@ $(APP_DIR)/test-safemath-portable$(EXE_EXTENSION): test/test-safemath-portable.c
 
 # General commands
 .PHONY: clean cloc docs docs-pdf coverage check-symbols check-win32-parse check-clang test-tsan
-.PHONY: check-rebuild check-stamps
+.PHONY: check-rebuild check-stamps check-harden
 # Release build commands
 .PHONY: all install test test-asan test-ubsan test-watch uninstall watch check-sanitizer-build
 # Debug build commands
@@ -983,7 +1042,7 @@ check-clang: ## Check that the library still compiles under clang
 ifeq ($(CLANG),)
 	@printf "check-clang: skipped (clang is not installed)\n"
 else
-	$(CLANG) -fsyntax-only $(CFLAGS) $(INCLUDE) $(OS_SPECIFIC_COMPILE_FLAGS) \
+	$(CLANG) -fsyntax-only $(CFLAGS) $(FIBER_CFLAGS) $(INCLUDE) $(OS_SPECIFIC_COMPILE_FLAGS) \
 		$(patsubst $(OBJ_DIR)/%.o,src/%.c,$(LIBOBJECTS))
 endif
 
@@ -1050,6 +1109,77 @@ check-stamps: ## Check that every compile rule names its tree's flag stamp
 	     printf "never rebuilt when they change. See test/stamp-audit.awk for what\n" >&2; \
 	     printf "each arm means and how to fix it.\n" >&2; \
 	     exit 1; }
+
+# The hardening flags, read back: a probe that stops matching, a flag lost from a
+# variable, or one a tool took and did nothing with, all look like flags that
+# worked. On Linux:
+#
+#   what to ask for   is what this compiler and C library can do, found out here
+#                     and not taken from HARDEN_CFLAGS, which is what is being
+#                     judged: a flag is asked for if, with the library's own
+#                     flags, it is accepted and changes the code of one function;
+#   the compiler      has to make different code of that function when the flag
+#                     is turned off after LIB_CFLAGS, so it was on in them. The
+#                     same flags twice have to make the same code;
+#   the library       has to have RELRO and BIND_NOW, the canary's failure call,
+#                     and a checked copy. The control is that function built with
+#                     none of them, where each has to be found missing.
+LIB_CFLAGS = $(CFLAGS) $(INCLUDE) $(OS_SPECIFIC_COMPILE_FLAGS)
+HARDEN_DIR := $(BUILD_DIR)/harden
+check-harden: ## Fail if the library was not built and linked with the hardening flags
+check-harden: $(APP_DIR)/$(TARGET)
+	@if [ -n '$(call gcu_flag_ok,-fgcu-not-a-real-flag)' ]; then \
+		printf 'check-harden: the probe accepted a flag that does not exist, so it certifies nothing\n' >&2; \
+		exit 1; \
+	fi
+	@if [ -z '$(strip $(HARDEN_CFLAGS))' ]; then \
+		printf 'check-harden: no hardening flag survived the probe on this platform\n' >&2; \
+		exit 1; \
+	fi
+ifeq ($(OS_NAME), Linux)
+	@fail() { printf '\033[0;31mcheck-harden: %s\033[0m\n' "$$*" >&2; exit 1; }; \
+	command -v readelf >/dev/null 2>&1 || fail 'readelf is required'; \
+	mkdir -p $(HARDEN_DIR) && printf '$(HARDEN_PROBE_SOURCE)' > $(HARDEN_DIR)/probe.c || exit 1; \
+	base() { $(CC) $(HARDEN_PROBE_CFLAGS) "$$@" -g0 -S -o - $(HARDEN_DIR)/probe.c 2>/dev/null; }; \
+	built() { $(CC) $(LIB_CFLAGS) "$$@" -g0 -S -o - $(HARDEN_DIR)/probe.c; }; \
+	with=$$(built) && again=$$(built) || fail 'the probe did not compile with LIB_CFLAGS'; \
+	[ "$$with" = "$$again" ] || fail 'the same flags made different code, so this certifies nothing'; \
+	offs=; wanted='relro now'; \
+	judge() { \
+		off=$$1; mark=$$2; shift 2; \
+		on=$$(base "$$@") && none=$$(base "$$off") && [ "$$on" != "$$none" ] || return 0; \
+		offs="$$offs $$off"; wanted="$$wanted$$mark"; \
+		without=$$(built "$$off") || fail "the probe did not compile with $$off"; \
+		[ "$$with" != "$$without" ] || fail "$$off changes nothing, so what it turns off is not on in LIB_CFLAGS"; \
+	}; \
+	judge -fno-stack-protector ' canary' -fstack-protector-strong; \
+	judge -fno-stack-clash-protection '' -fstack-clash-protection; \
+	judge -fcf-protection=none '' -fcf-protection=full; \
+	judge -U_FORTIFY_SOURCE ' checked-copies' -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2; \
+	missing() { \
+		dynamic=$$(readelf -dW "$$1") && segments=$$(readelf -lW "$$1") && \
+			symbols=$$(readelf --dyn-syms -W "$$1") || { echo unreadable; return; }; \
+		found=; \
+		case $$segments in *GNU_RELRO*) found="$$found relro" ;; esac; \
+		case $$dynamic in *BIND_NOW*) found="$$found now" ;; esac; \
+		case $$symbols in *__stack_chk_fail*) found="$$found canary" ;; esac; \
+		case $$symbols in *_chk@*|*"_chk "*) found="$$found checked-copies" ;; esac; \
+		lacks=; \
+		for property in $$wanted; do \
+			case " $$found " in *" $$property "*) ;; *) lacks="$$lacks $$property" ;; esac; \
+		done; \
+		echo $$lacks; \
+	}; \
+	$(CC) $(LIB_CFLAGS) $$offs -shared -Wl,-z,norelro,-z,lazy \
+		-o $(HARDEN_DIR)/control.so $(HARDEN_DIR)/probe.c || fail 'the control did not build'; \
+	control=$$(missing $(HARDEN_DIR)/control.so); \
+	[ "$$control" = "$$wanted" ] || \
+		fail "built without any of it, the control was found missing only \"$$control\" of \"$$wanted\", so this certifies nothing"; \
+	library=$$(missing $(APP_DIR)/$(TARGET)); \
+	[ -z "$$library" ] || fail "$(TARGET) is missing: $$library"; \
+	printf 'check-harden: the library has %s; each of%s changes the code\n' "$$wanted" "$$offs"
+endif
+	@printf 'check-harden: %s\n' '$(strip $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS))'
 
 check-win32-parse: ## Parse-check the headers' Windows branches
 check-win32-parse: | $(BUILD_DIR)/include/$(SUITE)/$(PROJECT)/float.h $(BUILD_DIR)/include/$(SUITE)/$(PROJECT)/libver_gen.h
@@ -1145,7 +1275,9 @@ ASAN_OBJ_DIR := $(ASAN_BUILD_DIR)/objects
 ASAN_APP_DIR := $(ASAN_BUILD_DIR)/apps
 ASAN_TARGET := $(BASE_NAME_PREFIX)-asan.so
 
-ASAN_CFLAGS := $(CFLAGS) $(ASAN_UBSAN_FLAGS)
+# _FORTIFY_SOURCE is off in both instrumented trees: a checked copy goes around
+# the interceptor that would report the overflow.
+ASAN_CFLAGS := $(CFLAGS) -U_FORTIFY_SOURCE $(ASAN_UBSAN_FLAGS)
 ASAN_CXXFLAGS := $(CXXFLAGS) $(ASAN_UBSAN_FLAGS)
 ASAN_LDFLAGS := $(LDFLAGS) $(ASAN_UBSAN_FLAGS)
 
@@ -1202,7 +1334,7 @@ $(ASAN_OBJ_DIR)/%.o: src/%.c $(ASAN_FLAGS_STAMP) \
 		  $(BUILD_DIR)/include/$(SUITE)/$(PROJECT)/libver_gen.h
 	@printf "\n### Compiling (ASan+UBSan): $@ ###\n"
 	@mkdir -p $(@D)
-	$(CC) $(ASAN_CFLAGS) $(INCLUDE) -c $< -o $@ $(OS_SPECIFIC_COMPILE_FLAGS)
+	$(CC) $(ASAN_CFLAGS) $(FILE_CFLAGS) $(INCLUDE) -c $< -o $@ $(OS_SPECIFIC_COMPILE_FLAGS)
 
 $(ASAN_OBJ_DIR)/hash.o: src/hash.template.c
 $(ASAN_OBJ_DIR)/vector.o: src/vector.template.c
@@ -1301,7 +1433,7 @@ TSAN_OBJ_DIR := $(TSAN_BUILD_DIR)/objects
 TSAN_APP_DIR := $(TSAN_BUILD_DIR)/apps
 TSAN_TARGET := $(BASE_NAME_PREFIX)-tsan.so
 
-TSAN_CFLAGS := $(CFLAGS) $(TSAN_FLAGS)
+TSAN_CFLAGS := $(CFLAGS) -U_FORTIFY_SOURCE $(TSAN_FLAGS)
 TSAN_CXXFLAGS := $(CXXFLAGS) $(TSAN_FLAGS)
 TSAN_LDFLAGS := $(LDFLAGS) $(TSAN_FLAGS)
 
@@ -1345,7 +1477,7 @@ $(TSAN_OBJ_DIR)/%.o: src/%.c $(TSAN_FLAGS_STAMP) \
 		  $(BUILD_DIR)/include/$(SUITE)/$(PROJECT)/libver_gen.h
 	@printf "\n### Compiling (TSan): $@ ###\n"
 	@mkdir -p $(@D)
-	$(CC) $(TSAN_CFLAGS) $(INCLUDE) -c $< -o $@ $(OS_SPECIFIC_COMPILE_FLAGS)
+	$(CC) $(TSAN_CFLAGS) $(FILE_CFLAGS) $(INCLUDE) -c $< -o $@ $(OS_SPECIFIC_COMPILE_FLAGS)
 
 $(TSAN_OBJ_DIR)/hash.o: src/hash.template.c
 $(TSAN_OBJ_DIR)/vector.o: src/vector.template.c
@@ -1466,7 +1598,7 @@ $(APP_DIR)/plant-fiber-$(1)/fiber.o: src/fiber.c $(FLAGS_STAMP) \
 		  $(BUILD_DIR)/include/$(SUITE)/$(PROJECT)/libver_gen.h
 	@printf "\n### Compiling fiber.c with $(2) planted ###\n"
 	@mkdir -p $$(@D)
-	$$(CC) $$(CFLAGS) -DGCU_FIBER_PLANT_$(2) $$(INCLUDE) -c $$< -o $$@ $$(OS_SPECIFIC_COMPILE_FLAGS)
+	$$(CC) $$(CFLAGS) $$(FILE_CFLAGS) -DGCU_FIBER_PLANT_$(2) $$(INCLUDE) -c $$< -o $$@ $$(OS_SPECIFIC_COMPILE_FLAGS)
 
 $(APP_DIR)/plant-fiber-$(1)/$(TARGET): $(APP_DIR)/plant-fiber-$(1)/fiber.o \
 		$(filter-out $(OBJ_DIR)/fiber.o,$(LIBOBJECTS)) $(FLAGS_STAMP)
@@ -1484,7 +1616,7 @@ $(ASAN_APP_DIR)/plant-fiber-$(1)/fiber.o: src/fiber.c $(ASAN_FLAGS_STAMP) \
 		  $(BUILD_DIR)/include/$(SUITE)/$(PROJECT)/libver_gen.h
 	@printf "\n### Compiling (ASan+UBSan) fiber.c with $(2) planted ###\n"
 	@mkdir -p $$(@D)
-	$$(CC) $$(ASAN_CFLAGS) -DGCU_FIBER_PLANT_$(2) $$(INCLUDE) -c $$< -o $$@ $$(OS_SPECIFIC_COMPILE_FLAGS)
+	$$(CC) $$(ASAN_CFLAGS) $$(FILE_CFLAGS) -DGCU_FIBER_PLANT_$(2) $$(INCLUDE) -c $$< -o $$@ $$(OS_SPECIFIC_COMPILE_FLAGS)
 
 $(ASAN_APP_DIR)/plant-fiber-$(1)/$(ASAN_TARGET): $(ASAN_APP_DIR)/plant-fiber-$(1)/fiber.o \
 		$(filter-out $(ASAN_OBJ_DIR)/fiber.o,$(ASAN_LIBOBJECTS)) $(ASAN_FLAGS_STAMP)
@@ -1500,7 +1632,7 @@ $(TSAN_APP_DIR)/plant-fiber-$(1)/fiber.o: src/fiber.c $(TSAN_FLAGS_STAMP) \
 		  $(BUILD_DIR)/include/$(SUITE)/$(PROJECT)/libver_gen.h
 	@printf "\n### Compiling (TSan) fiber.c with $(2) planted ###\n"
 	@mkdir -p $$(@D)
-	$$(CC) $$(TSAN_CFLAGS) -DGCU_FIBER_PLANT_$(2) $$(INCLUDE) -c $$< -o $$@ $$(OS_SPECIFIC_COMPILE_FLAGS)
+	$$(CC) $$(TSAN_CFLAGS) $$(FILE_CFLAGS) -DGCU_FIBER_PLANT_$(2) $$(INCLUDE) -c $$< -o $$@ $$(OS_SPECIFIC_COMPILE_FLAGS)
 
 $(TSAN_APP_DIR)/plant-fiber-$(1)/$(TSAN_TARGET): $(TSAN_APP_DIR)/plant-fiber-$(1)/fiber.o \
 		$(filter-out $(TSAN_OBJ_DIR)/fiber.o,$(TSAN_LIBOBJECTS)) $(TSAN_FLAGS_STAMP)
@@ -2193,15 +2325,15 @@ COMMON_STAMP_TEXT := $(CC) $(CXX) $(INCLUDE) $(TESTFLAGS) $(GTEST_FLAGS_NOW) \
 .PHONY: force-flags
 $(FLAGS_STAMP): force-flags
 	@mkdir -p $(@D)
-	@printf '%s\n' '$(COMMON_STAMP_TEXT) $(CFLAGS) $(CXXFLAGS) $(LDFLAGS) $(CUTILLIBRARY) $(call TEST_CPPFLAGS_ALL,$(APP_DIR))' > $@.new
+	@printf '%s\n' '$(COMMON_STAMP_TEXT) $(CFLAGS) $(FILE_CFLAGS) $(FIBER_CFLAGS) $(CXXFLAGS) $(LDFLAGS) $(CUTILLIBRARY) $(call TEST_CPPFLAGS_ALL,$(APP_DIR))' > $@.new
 	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@
 
 $(ASAN_FLAGS_STAMP): force-flags
 	@mkdir -p $(@D)
-	@printf '%s\n' '$(COMMON_STAMP_TEXT) $(ASAN_CFLAGS) $(ASAN_CXXFLAGS) $(ASAN_LDFLAGS) $(ASAN_CUTILLIBRARY) $(call TEST_CPPFLAGS_ALL,$(ASAN_APP_DIR))' > $@.new
+	@printf '%s\n' '$(COMMON_STAMP_TEXT) $(ASAN_CFLAGS) $(FILE_CFLAGS) $(FIBER_CFLAGS) $(ASAN_CXXFLAGS) $(ASAN_LDFLAGS) $(ASAN_CUTILLIBRARY) $(call TEST_CPPFLAGS_ALL,$(ASAN_APP_DIR))' > $@.new
 	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@
 
 $(TSAN_FLAGS_STAMP): force-flags
 	@mkdir -p $(@D)
-	@printf '%s\n' '$(COMMON_STAMP_TEXT) $(TSAN_CFLAGS) $(TSAN_CXXFLAGS) $(TSAN_LDFLAGS) $(TSAN_CUTILLIBRARY) $(call TEST_CPPFLAGS_ALL,$(TSAN_APP_DIR))' > $@.new
+	@printf '%s\n' '$(COMMON_STAMP_TEXT) $(TSAN_CFLAGS) $(FILE_CFLAGS) $(FIBER_CFLAGS) $(TSAN_CXXFLAGS) $(TSAN_LDFLAGS) $(TSAN_CUTILLIBRARY) $(call TEST_CPPFLAGS_ALL,$(TSAN_APP_DIR))' > $@.new
 	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@

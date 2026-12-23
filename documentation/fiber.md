@@ -67,8 +67,11 @@ A new fiber starts in the default environment (round to nearest, all exceptions
 masked), not in whatever mode its creator was in when it was made.
 
 Not supported: x86-64 with a CET shadow stack enforced.  A `ret` into a stack
-the shadow stack has not seen faults where that is enforced.  Linux user space
-does not enforce it by default.
+the shadow stack has not seen faults where that is enforced.  It is enforced
+only in a process whose every object says that it can be.  `fiber.c` is compiled
+with the branch half of `-fcf-protection` alone, so the library does not say so,
+and refuses to compile otherwise.  A program that turns shadow stacks on by
+another route cannot use fibers.
 
 ### 2.2 Windows uses its own Fiber API
 

@@ -406,9 +406,12 @@ void gcu_fiber_switch_asm(void ** save_sp, void * new_sp);
 //   16  r15  24 r14  32 r13  40 r12  48 rbx  56 rbp   64  return address
 //
 // Not CET shadow-stack safe: `ret` into a stack the shadow stack has not seen
-// faults where it is enforced.  Linux user space does not enforce it by
-// default.
+// faults where it is enforced.  It is enforced only in a process whose every
+// object says it can be, so this one must not say so.
 //
+#if defined(__CET__) && (__CET__ & 2)
+#error "compile fiber.c with -fcf-protection=none -fcf-protection=branch: it is not shadow-stack safe"
+#endif
 #ifdef GCU_FIBER_PLANT_NO_MXCSR
 #define GCU_FIBER_ASM_MXCSR_SAVE ""
 #define GCU_FIBER_ASM_MXCSR_LOAD ""
