@@ -38,7 +38,8 @@ running fiber has exactly one place to go back to.
 signal mask.  A fiber switch that costs a system call is not a cheap switch,
 and nothing here wants the signal mask to travel with a fiber.
 
-So each supported architecture has a short routine that saves exactly what the
+So each supported architecture has a short routine, written from its ABI
+document, that saves exactly what the
 ABI makes callee-saved, on the outgoing stack, stores the stack pointer, loads
 the incoming one and restores.  The routines are `__asm__` blocks in
 `src/fiber.c`; there is no separate assembly file, so the build has nothing
@@ -48,6 +49,10 @@ new to know about.
 | --- | --- |
 | x86-64 System V | `rbx rbp r12-r15`, the MXCSR control bits, the x87 control word |
 | arm64 | `x19-x30` (frame pointer and link register included), `d8-d15`, `sp`, `FPCR` |
+| i686 System V | `ebx esi edi ebp`, the x87 control word, and the MXCSR control bits where the processor has SSE (asked at run time) |
+| PowerPC, 32-bit System V and big-endian 64-bit ELFv1 | `r14-r31`, `f14-f31`, `CR2-CR4`, the link register, the TOC pointer (64-bit), FPSCR's control fields, and `v20-v31` with `VRSAVE` where the processor has AltiVec (asked at run time, since a caller may use it whatever the library was built for) |
+| s390x | `r6-r15`, `f8-f15`, the FPC masks and rounding mode |
+| SPARC V9 | the register windows, flushed to the stack and refilled from the other one; FSR's rounding direction, trap enables and NS bit.  No floating-point register is callee-saved |
 
 The floating-point control state is the part that is easy to leave out and
 costly to leave out.  Rounding mode and exception masks live in registers that
@@ -196,8 +201,9 @@ defect.
 | --- | --- | --- |
 | `NO_MXCSR` | the rounding test | `double` and `MXCSR` probes wrong on every round, `fegetround` and `long double` right |
 | `NO_X87CW` | the rounding test | `fegetround` and `long double` wrong on every round, `double` and `MXCSR` right |
-| `NO_FPCR` (arm64) | `suite/tools/xarch/fiber.sh` under qemu-user | rounding checks fail |
-| `NO_CALLEE_SAVED` | `CalleeSavedRegistersSurviveSwitchesInBothDirections` (x86-64: r12 is not saved; arm64: x28), and the same check in `fiber-check.c` | one register of the resumer or the fiber changes across a switch; on x86-64 the plain suite then crashes later, which the gate does not need |
+| `NO_FPCR` (arm64), `NO_FPCONTROL` (PowerPC, s390x, sparc64) | `suite/tools/xarch/fiber.sh` under qemu-user | rounding checks fail |
+| `NO_VMX` (PowerPC) | the callee-saved register check | a vector register changes across a switch |
+| `NO_CALLEE_SAVED` | `CalleeSavedRegistersSurviveSwitchesInBothDirections` (r12 on x86-64, edi on i686, x28 on arm64, r14 on PowerPC, r8 on s390x), and the same check in `fiber-check.c`.  On sparc64 the windows are not flushed | one register of the resumer or the fiber changes across a switch; on x86-64 the plain suite then crashes later, which the gate does not need |
 | `NO_ASAN` | ASan, `detect_stack_use_after_return=0` | `stack-buffer-underflow` in a frame the exception had skipped |
 | `NO_ASAN`, default options | ASan prints a warning, exit 0 | see below |
 | `NO_TSAN` | a test that asks which TSan context is running | every fiber is the host thread's context; a deep-park test also crashes TSan |
@@ -211,8 +217,19 @@ both modes.
 
 ## 5. Known gaps
 
-- The sanitizers do not run under qemu-user, so arm64 has a functional gate
-  (`suite/tools/xarch/fiber.sh`) and no sanitizer gate.
+- The sanitizers do not run under qemu-user, so arm64, PowerPC, s390x and
+  sparc64 have a functional gate (`suite/tools/xarch/fiber.sh`) and no
+  sanitizer gate.  The AddressSanitizer annotations have been run on i686,
+  natively.
+- None of the switches added for PowerPC, s390x and sparc64 has run on the
+  processor itself, only under qemu-user.
+- A check of callee-saved registers sees only what the C around the switch does
+  not happen to save and restore on its own, which differs with optimisation.
+  On s390x at `-O0` the planted register defect goes unseen; the gate builds at
+  `-O2`.
+- Under qemu-user two tests can fail for the emulator's reasons: it does not
+  enforce an address-space limit, and on 32-bit targets an inaccessible region
+  of its own can adjoin a guard page, so the two read as one mapping.
 - On Windows only wine has run this.  Windows x64 also makes XMM6-XMM15
 non-volatile; the arm relies on `SwitchToFiber` to keep them and **no test
 measures that**.
@@ -221,6 +238,6 @@ measures that**.
   allocate their own per-fiber state between them.  The test that reads the
   guard page out of `/proc/self/maps` does not depend on layout and runs in
   every build.
-- macOS and the architectures with no switch (s390x, powerpc, sparc, i686)
-  build, link, and return `GCU_FIBER_ERR_UNSUPPORTED`; the tests report an
+- macOS, little-endian PowerPC64 and every other architecture with no switch
+  (32-bit arm and RISC-V among them) build, link, and return `GCU_FIBER_ERR_UNSUPPORTED`; the tests report an
   explicit skip there.

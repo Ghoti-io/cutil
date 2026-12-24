@@ -24,9 +24,9 @@
  * Fibers.  See fiber.h for the contract and `documentation/fiber.md` for the
  * reasoning.
  *
- * Three implementations share this file, chosen at compile time: a pair of
- * hand-written context switches for ELF targets (x86-64 System V and arm64),
- * the Windows Fiber API, and a stub for everything else that reports
+ * Three implementations share this file, chosen at compile time: hand-written
+ * context switches for ELF targets (x86-64, i686, arm64, 32-bit PowerPC,
+ * big-endian PowerPC64, s390x and sparc64), the Windows Fiber API, and a stub for everything else that reports
  * ::GCU_FIBER_ERR_UNSUPPORTED so that a build for any architecture still
  * links.
  *
@@ -39,18 +39,23 @@
  * checking nothing.  No ordinary build defines one; defining one anywhere
  * else produces a library that is wrong on purpose.
  *
- *   - `GCU_FIBER_PLANT_NO_MXCSR`: the x86-64 switch does not save or restore
+ *   - `GCU_FIBER_PLANT_NO_MXCSR`: the x86 switches do not save or restore
  *     the MXCSR control bits.
- *   - `GCU_FIBER_PLANT_NO_X87CW`: the x86-64 switch does not save or restore
+ *   - `GCU_FIBER_PLANT_NO_X87CW`: the x86 switches do not save or restore
  *     the x87 control word.
+ *   - `GCU_FIBER_PLANT_NO_FPCONTROL`: the PowerPC, s390x and sparc64 switches
+ *     leave the floating-point control register as the other context had it.
+ *   - `GCU_FIBER_PLANT_NO_VMX`: the PowerPC switches do not restore the
+ *     AltiVec registers.
  *   - `GCU_FIBER_PLANT_NO_FPCR`: the arm64 switch does not save or restore
  *     FPCR.
  *   - `GCU_FIBER_PLANT_NO_ASAN`: the switch does not tell AddressSanitizer
  *     about the new stack.
  *   - `GCU_FIBER_PLANT_NO_TSAN`: the switch does not tell ThreadSanitizer
  *     about the new fiber.
- *   - `GCU_FIBER_PLANT_NO_CALLEE_SAVED`: the x86-64 switch does not save or
- *     restore r12; the arm64 switch does not save or restore x28.
+ *   - `GCU_FIBER_PLANT_NO_CALLEE_SAVED`: one callee-saved register comes back
+ *     wrong: r12 on x86-64, edi on i686, x28 on arm64, r14 on PowerPC and r8
+ *     on s390x.  On sparc64 the register windows are not flushed.
  *
  * The Windows arm honours `GCU_FIBER_PLANT_NO_MXCSR` and
  * `GCU_FIBER_PLANT_NO_X87CW` as well, since it saves the same two registers,
@@ -366,7 +371,7 @@ bool gcu_fiber_is_finished(const GCU_Fiber * fiber) {
 
 #elif GCU_FIBER_SUPPORTED
 //==========================================================================
-// ELF, x86-64 System V and arm64: a hand-written switch.
+// ELF: a hand-written switch for each processor, and the C around it.
 //
 // makecontext/swapcontext are not used: POSIX removed them in 2008, and
 // swapcontext makes a system call on every switch to save the signal mask.
@@ -380,17 +385,49 @@ bool gcu_fiber_is_finished(const GCU_Fiber * fiber) {
 
 #include <ghoti.io/cutil/error.h>
 
+#if defined(__powerpc__)
+#include <sys/auxv.h>
+#endif
+
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
 #endif
 
-/**
- * Save the running context's registers on its own stack, store the resulting
- * stack pointer through @p save_sp, switch to @p new_sp and restore what is
- * saved there.  Returns, in the new context, to wherever that context last
- * left from -- or, for a fresh stack, into gcu_fiber_main().
+/*
+ * Each processor's arm defines two things:
+ *
+ *   gcu_fiber_switch(save_sp, new_sp) saves the running context's registers on
+ *   its own stack, stores the resulting stack pointer through save_sp,
+ *   switches to new_sp and restores what is saved there.  It returns, in the
+ *   new context, to wherever that context last left from -- or, for a fresh
+ *   stack, into gcu_fiber_main().
+ *
+ *   gcu_fiber_prepare_stack(top, entry) builds the first frame on a new stack,
+ *   so that switching to it "returns" into entry with the stack as the ABI has
+ *   it at a function's first instruction, in the default floating-point
+ *   environment.  top is one past the highest usable byte and 16-byte aligned;
+ *   the result is the stack pointer to switch to.
+ *
+ * The arms are written from the processors' ABI documents.
  */
+
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__s390x__) || \
+    defined(__sparc__)
 void gcu_fiber_switch_asm(void ** save_sp, void * new_sp);
+
+static inline void gcu_fiber_switch(void ** save_sp, void * new_sp) {
+  gcu_fiber_switch_asm(save_sp, new_sp);
+}
+#endif
+
+#if defined(__x86_64__) || defined(__i386__)
+#if defined(__CET__) && (__CET__ & 2)
+#error "compile fiber.c with -fcf-protection=none -fcf-protection=branch: it is not shadow-stack safe"
+#endif
+
+#define GCU_FIBER_DEFAULT_MXCSR 0x1f80u /* all exceptions masked, nearest */
+#define GCU_FIBER_DEFAULT_X87CW 0x037fu /* all masked, 64-bit, nearest */
+#endif
 
 #if defined(__x86_64__)
 //
@@ -409,9 +446,6 @@ void gcu_fiber_switch_asm(void ** save_sp, void * new_sp);
 // faults where it is enforced.  It is enforced only in a process whose every
 // object says it can be, so this one must not say so.
 //
-#if defined(__CET__) && (__CET__ & 2)
-#error "compile fiber.c with -fcf-protection=none -fcf-protection=branch: it is not shadow-stack safe"
-#endif
 #ifdef GCU_FIBER_PLANT_NO_MXCSR
 #define GCU_FIBER_ASM_MXCSR_SAVE ""
 #define GCU_FIBER_ASM_MXCSR_LOAD ""
@@ -476,16 +510,6 @@ __asm__(
   ".size gcu_fiber_switch_asm, .-gcu_fiber_switch_asm\n"
 );
 
-#define GCU_FIBER_DEFAULT_MXCSR 0x1f80u /* all exceptions masked, nearest */
-#define GCU_FIBER_DEFAULT_X87CW 0x037fu /* all masked, 64-bit, nearest */
-
-/**
- * Build the first frame on a new stack so that switching to it "returns" into
- * @p entry with the stack aligned as at a function's first instruction.
- *
- * @param top One past the highest usable byte; 16-byte aligned.
- * @return The stack pointer to switch to.
- */
 static void * gcu_fiber_prepare_stack(char * top, void (*entry)(void)) {
   uint64_t * frame = (uint64_t *)(void *)(top - 80);
   memset(frame, 0, 80);
@@ -573,18 +597,444 @@ __asm__(
   ".size gcu_fiber_switch_asm, .-gcu_fiber_switch_asm\n"
 );
 
-/**
- * Build the first frame on a new stack so that switching to it "returns" into
- * @p entry.  FPCR starts at zero: round to nearest, no traps, no flush.
- *
- * @param top One past the highest usable byte; 16-byte aligned.
- * @return The stack pointer to switch to.
- */
+// FPCR starts at zero: round to nearest, no traps, no flush.
 static void * gcu_fiber_prepare_stack(char * top, void (*entry)(void)) {
   uint64_t * frame = (uint64_t *)(void *)(top - 176);
   memset(frame, 0, 176);
   frame[11] = (uint64_t)(uintptr_t)entry; // x30, the link register
   return frame;
+}
+
+#elif defined(__i386__)
+//
+// i386 System V.  Callee-saved: ebx, esi, edi, ebp; the x87 control word and,
+// where the processor has SSE, the MXCSR control bits.  The library may be
+// built for a processor without SSE and still run a caller that uses it, so
+// whether there is an MXCSR to switch is asked at run time.
+//
+// Frame, at the saved stack pointer, lowest address first:
+//    0  MXCSR   4  x87 control word   8  scratch for the merge
+//   16  edi  20 esi  24 ebx  28 ebp   32  return address
+//
+void gcu_fiber_switch_asm(void ** save_sp, void * new_sp, int has_sse);
+
+static inline void gcu_fiber_switch(void ** save_sp, void * new_sp) {
+  gcu_fiber_switch_asm(save_sp, new_sp, __builtin_cpu_supports("sse"));
+}
+
+#ifdef GCU_FIBER_PLANT_NO_MXCSR
+#define GCU_FIBER_ASM_MXCSR_SAVE ""
+#define GCU_FIBER_ASM_MXCSR_LOAD ""
+#else
+#define GCU_FIBER_ASM_MXCSR_SAVE \
+  "  testl %esi, %esi\n" \
+  "  jz 1f\n" \
+  "  stmxcsr (%esp)\n" \
+  "1:\n"
+#define GCU_FIBER_ASM_MXCSR_LOAD \
+  "  testl %esi, %esi\n" \
+  "  jz 2f\n" \
+  "  stmxcsr 8(%esp)\n" \
+  "  movl 8(%esp), %eax\n" \
+  "  andl $0x3f, %eax\n" \
+  "  movl (%esp), %edx\n" \
+  "  andl $0xffc0, %edx\n" \
+  "  orl %edx, %eax\n" \
+  "  movl %eax, 8(%esp)\n" \
+  "  ldmxcsr 8(%esp)\n" \
+  "2:\n"
+#endif
+
+#ifdef GCU_FIBER_PLANT_NO_X87CW
+#define GCU_FIBER_ASM_X87_SAVE ""
+#define GCU_FIBER_ASM_X87_LOAD ""
+#else
+#define GCU_FIBER_ASM_X87_SAVE "  fnstcw 4(%esp)\n"
+#define GCU_FIBER_ASM_X87_LOAD "  fldcw 4(%esp)\n"
+#endif
+
+#ifdef GCU_FIBER_PLANT_NO_CALLEE_SAVED
+#define GCU_FIBER_ASM_POP_ESI "  popl %esi\n  xorl %edi, %edi\n"
+#else
+#define GCU_FIBER_ASM_POP_ESI "  popl %esi\n"
+#endif
+
+__asm__(
+  ".text\n"
+  ".p2align 4\n"
+  ".globl gcu_fiber_switch_asm\n"
+  ".hidden gcu_fiber_switch_asm\n"
+  ".type gcu_fiber_switch_asm, @function\n"
+  "gcu_fiber_switch_asm:\n"
+  "  pushl %ebp\n"
+  "  pushl %ebx\n"
+  "  pushl %esi\n"
+  "  pushl %edi\n"
+  "  subl $16, %esp\n"
+  "  movl 36(%esp), %ecx\n"             /* save_sp */
+  "  movl 40(%esp), %edx\n"             /* new_sp */
+  "  movl 44(%esp), %esi\n"             /* has_sse */
+  GCU_FIBER_ASM_MXCSR_SAVE
+  GCU_FIBER_ASM_X87_SAVE
+  "  movl %esp, (%ecx)\n"
+  "  movl %edx, %esp\n"
+  GCU_FIBER_ASM_MXCSR_LOAD
+  GCU_FIBER_ASM_X87_LOAD
+  "  addl $16, %esp\n"
+  "  popl %edi\n"
+  GCU_FIBER_ASM_POP_ESI
+  "  popl %ebx\n"
+  "  popl %ebp\n"
+  "  ret\n"
+  ".size gcu_fiber_switch_asm, .-gcu_fiber_switch_asm\n"
+);
+
+static void * gcu_fiber_prepare_stack(char * top, void (*entry)(void)) {
+  // At a function's first instruction esp + 4 is a multiple of 16, so entry
+  // finds esp at top - 4, with a null return address there.
+  uint32_t * frame = (uint32_t *)(void *)(top - 40);
+  memset(frame, 0, 40);
+  frame[0] = GCU_FIBER_DEFAULT_MXCSR;
+  frame[1] = GCU_FIBER_DEFAULT_X87CW;
+  frame[8] = (uint32_t)(uintptr_t)entry;
+  return frame;
+}
+
+#elif defined(__powerpc__)
+//
+// PowerPC, Linux: the 32-bit System V ABI and the 64-bit ELFv1 ABI.
+// Callee-saved: r1, r14-r31, f14-f31, CR2-CR4, the control bits of FPSCR
+// (fields 6 and 7: the exception enables, NI and the rounding mode) and, where
+// the processor has AltiVec, v20-v31 and VRSAVE.  A caller built for AltiVec
+// may keep values there across a switch whatever the library was built for, so
+// that is asked at run time.
+//
+void gcu_fiber_switch_asm(void ** save_sp, void * new_sp, long has_vmx);
+
+static inline void gcu_fiber_switch(void ** save_sp, void * new_sp) {
+  gcu_fiber_switch_asm(save_sp, new_sp,
+    (getauxval(AT_HWCAP) & PPC_FEATURE_HAS_ALTIVEC) != 0);
+}
+
+#ifdef GCU_FIBER_PLANT_NO_FPCONTROL
+#define GCU_FIBER_ASM_FPSCR_LOAD(off) ""
+#else
+#define GCU_FIBER_ASM_FPSCR_LOAD(off) \
+  "  lfd 0, " off "(1)\n" \
+  "  mtfsf 0x03, 0\n"
+#endif
+
+#ifdef GCU_FIBER_PLANT_NO_CALLEE_SAVED
+#define GCU_FIBER_ASM_BREAK_R14 "  li 14, 0\n"
+#else
+#define GCU_FIBER_ASM_BREAK_R14 ""
+#endif
+
+#ifdef GCU_FIBER_PLANT_NO_VMX
+#define GCU_FIBER_ASM_VMX_LOAD(n_off) ""
+#else
+#define GCU_FIBER_ASM_VMX_LOAD(n_off) \
+  "  .irp n,20,21,22,23,24,25,26,27,28,29,30,31\n" \
+  "  li 6, " n_off "+16*(\\n-20)\n" \
+  "  lvx \\n, 1, 6\n" \
+  "  .endr\n"
+#endif
+
+#define GCU_FIBER_ASM_F14_F31 \
+  "  .irp n,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
+
+#if defined(__powerpc64__)
+//
+// Frame, 544 bytes: 0 back chain, 40 the TOC pointer, 48 r14-r31,
+// 192 f14-f31, 336 FPSCR, 344 VRSAVE, 352 v20-v31.  The link register and CR
+// are in the frame above, where the ABI puts them.
+//
+__asm__(
+  ".section \".opd\",\"aw\"\n"
+  ".align 3\n"
+  ".globl gcu_fiber_switch_asm\n"
+  ".hidden gcu_fiber_switch_asm\n"
+  "gcu_fiber_switch_asm:\n"
+  ".quad .L.gcu_fiber_switch_asm, .TOC.@tocbase, 0\n"
+  ".text\n"
+  ".p2align 4\n"
+  ".type gcu_fiber_switch_asm, @function\n"
+  ".L.gcu_fiber_switch_asm:\n"
+  "  mflr 0\n"
+  "  std 0, 16(1)\n"
+  "  mfcr 0\n"
+  "  stw 0, 8(1)\n"
+  "  stdu 1, -544(1)\n"
+  "  std 2, 40(1)\n"
+  GCU_FIBER_ASM_F14_F31
+  "  std \\n, 48+8*(\\n-14)(1)\n"
+  "  stfd \\n, 192+8*(\\n-14)(1)\n"
+  "  .endr\n"
+  "  mffs 0\n"
+  "  stfd 0, 336(1)\n"
+  "  cmpdi 5, 0\n"
+  "  beq 1f\n"
+  "  .machine push\n"
+  "  .machine altivec\n"
+  "  mfspr 0, 256\n"
+  "  stw 0, 344(1)\n"
+  "  .irp n,20,21,22,23,24,25,26,27,28,29,30,31\n"
+  "  li 6, 352+16*(\\n-20)\n"
+  "  stvx \\n, 1, 6\n"
+  "  .endr\n"
+  "  .machine pop\n"
+  "1:\n"
+  "  std 1, 0(3)\n"
+  "  mr 1, 4\n"
+  GCU_FIBER_ASM_FPSCR_LOAD("336")
+  "  cmpdi 5, 0\n"
+  "  beq 2f\n"
+  "  .machine push\n"
+  "  .machine altivec\n"
+  "  lwz 0, 344(1)\n"
+  "  mtspr 256, 0\n"
+  GCU_FIBER_ASM_VMX_LOAD("352")
+  "  .machine pop\n"
+  "2:\n"
+  "  ld 2, 40(1)\n"
+  GCU_FIBER_ASM_F14_F31
+  "  ld \\n, 48+8*(\\n-14)(1)\n"
+  "  lfd \\n, 192+8*(\\n-14)(1)\n"
+  "  .endr\n"
+  GCU_FIBER_ASM_BREAK_R14
+  "  addi 1, 1, 544\n"
+  "  ld 0, 16(1)\n"
+  "  mtlr 0\n"
+  "  lwz 0, 8(1)\n"
+  "  mtcrf 0x38, 0\n"
+  "  blr\n"
+  ".size gcu_fiber_switch_asm, .-.L.gcu_fiber_switch_asm\n"
+);
+
+static void * gcu_fiber_prepare_stack(char * top, void (*entry)(void)) {
+  // Under ELFv1 a function pointer is the address of a descriptor holding the
+  // code's address and the TOC pointer it expects.
+  const uint64_t * descriptor = (const uint64_t *)(uintptr_t)entry;
+  // The frame "above": the header and parameter save area entry saves into.
+  char * above = top - 112;
+  char * frame = above - 544;
+  memset(frame, 0, 544 + 112);
+  *(uint64_t *)(void *)(above + 16) = descriptor[0]; // link register
+  *(uint64_t *)(void *)frame = (uint64_t)(uintptr_t)above;
+  *(uint64_t *)(void *)(frame + 40) = descriptor[1]; // TOC
+  *(uint32_t *)(void *)(frame + 344) = 0xffffffffu;  // VRSAVE
+  return frame;
+}
+
+#else
+//
+// Frame, 432 bytes: 0 back chain, 8 CR, 12 VRSAVE, 16 r14-r31, 88 f14-f31,
+// 232 FPSCR, 240 v20-v31.  The link register is in the frame above, where the
+// ABI puts it.
+//
+__asm__(
+  ".text\n"
+  ".p2align 4\n"
+  ".globl gcu_fiber_switch_asm\n"
+  ".hidden gcu_fiber_switch_asm\n"
+  ".type gcu_fiber_switch_asm, @function\n"
+  "gcu_fiber_switch_asm:\n"
+  "  mflr 0\n"
+  "  stw 0, 4(1)\n"
+  "  stwu 1, -432(1)\n"
+  "  mfcr 0\n"
+  "  stw 0, 8(1)\n"
+  "  stmw 14, 16(1)\n"
+  GCU_FIBER_ASM_F14_F31
+  "  stfd \\n, 88+8*(\\n-14)(1)\n"
+  "  .endr\n"
+  "  mffs 0\n"
+  "  stfd 0, 232(1)\n"
+  "  cmpwi 5, 0\n"
+  "  beq 1f\n"
+  "  .machine push\n"
+  "  .machine altivec\n"
+  "  mfspr 0, 256\n"
+  "  stw 0, 12(1)\n"
+  "  .irp n,20,21,22,23,24,25,26,27,28,29,30,31\n"
+  "  li 6, 240+16*(\\n-20)\n"
+  "  stvx \\n, 1, 6\n"
+  "  .endr\n"
+  "  .machine pop\n"
+  "1:\n"
+  "  stw 1, 0(3)\n"
+  "  mr 1, 4\n"
+  GCU_FIBER_ASM_FPSCR_LOAD("232")
+  "  cmpwi 5, 0\n"
+  "  beq 2f\n"
+  "  .machine push\n"
+  "  .machine altivec\n"
+  "  lwz 0, 12(1)\n"
+  "  mtspr 256, 0\n"
+  GCU_FIBER_ASM_VMX_LOAD("240")
+  "  .machine pop\n"
+  "2:\n"
+  GCU_FIBER_ASM_F14_F31
+  "  lfd \\n, 88+8*(\\n-14)(1)\n"
+  "  .endr\n"
+  "  lmw 14, 16(1)\n"
+  GCU_FIBER_ASM_BREAK_R14
+  "  lwz 0, 8(1)\n"
+  "  mtcrf 0x38, 0\n"
+  "  addi 1, 1, 432\n"
+  "  lwz 0, 4(1)\n"
+  "  mtlr 0\n"
+  "  blr\n"
+  ".size gcu_fiber_switch_asm, .-gcu_fiber_switch_asm\n"
+);
+
+static void * gcu_fiber_prepare_stack(char * top, void (*entry)(void)) {
+  // The frame "above": its back chain ends here, and entry saves its own link
+  // register at offset 4.
+  char * above = top - 16;
+  char * frame = above - 432;
+  memset(frame, 0, 432 + 16);
+  *(uint32_t *)(void *)(above + 4) = (uint32_t)(uintptr_t)entry;
+  *(uint32_t *)(void *)frame = (uint32_t)(uintptr_t)above;
+  *(uint32_t *)(void *)(frame + 12) = 0xffffffffu; // VRSAVE
+  return frame;
+}
+#endif
+
+#elif defined(__s390x__)
+//
+// s390x ELF ABI.  Callee-saved: r6-r13, r15, f8-f15, and the floating-point
+// control register's masks and rounding mode.  Its flags and data-exception
+// code accumulate on the thread, so the restore keeps them as they are.
+//
+// r6-r15 go where the ABI has a callee put them, in the register save area of
+// the caller's frame.  Below that, at the saved stack pointer:
+//    0  f8-f15   64  FPC   68  scratch for the merge
+//
+#ifdef GCU_FIBER_PLANT_NO_FPCONTROL
+#define GCU_FIBER_ASM_FPC_LOAD ""
+#else
+#define GCU_FIBER_ASM_FPC_LOAD \
+  "  stfpc 68(%r15)\n" \
+  "  l %r0, 68(%r15)\n" \
+  "  nilf %r0, 0x00ffff00\n" \
+  "  l %r1, 64(%r15)\n" \
+  "  nilf %r1, 0xff0000ff\n" \
+  "  or %r0, %r1\n" \
+  "  st %r0, 68(%r15)\n" \
+  "  lfpc 68(%r15)\n"
+#endif
+
+#ifdef GCU_FIBER_PLANT_NO_CALLEE_SAVED
+#define GCU_FIBER_ASM_BREAK_R8 "  lghi %r8, 0\n"
+#else
+#define GCU_FIBER_ASM_BREAK_R8 ""
+#endif
+
+__asm__(
+  ".text\n"
+  ".p2align 4\n"
+  ".globl gcu_fiber_switch_asm\n"
+  ".hidden gcu_fiber_switch_asm\n"
+  ".type gcu_fiber_switch_asm, @function\n"
+  "gcu_fiber_switch_asm:\n"
+  "  stmg %r6, %r15, 48(%r15)\n"
+  "  aghi %r15, -80\n"
+  "  .irp n,8,9,10,11,12,13,14,15\n"
+  "  std %f\\n, 8*(\\n-8)(%r15)\n"
+  "  .endr\n"
+  "  stfpc 64(%r15)\n"
+  "  stg %r15, 0(%r2)\n"
+  "  lgr %r15, %r3\n"
+  GCU_FIBER_ASM_FPC_LOAD
+  "  .irp n,8,9,10,11,12,13,14,15\n"
+  "  ld %f\\n, 8*(\\n-8)(%r15)\n"
+  "  .endr\n"
+  "  aghi %r15, 80\n"
+  "  lmg %r6, %r15, 48(%r15)\n"
+  GCU_FIBER_ASM_BREAK_R8
+  "  br %r14\n"
+  ".size gcu_fiber_switch_asm, .-gcu_fiber_switch_asm\n"
+);
+
+static void * gcu_fiber_prepare_stack(char * top, void (*entry)(void)) {
+  // entry is owed a 160-byte save area above its stack pointer.  The first
+  // switch loads r14 and r15 from the slots of the same area.
+  char * above = top - 160;
+  char * frame = above - 80;
+  memset(frame, 0, 80 + 160);
+  *(uint64_t *)(void *)(above + 112) = (uint64_t)(uintptr_t)entry; // r14
+  *(uint64_t *)(void *)(above + 120) = (uint64_t)(uintptr_t)above; // r15
+  return frame;
+}
+
+#elif defined(__sparc__)
+//
+// SPARC V9.  The callee-saved registers are those of the register window, and
+// no floating-point register is.  A switch opens a window, flushes every other
+// one to its stack, and then has only to change the frame pointer and return
+// address: the `restore` that returns refills the window from the new stack.
+// Of FSR the rounding direction, the trap enables and the NS bit are switched;
+// its flags stay with the thread.
+//
+// %sp is the address less 2047.  Our frame holds, past the 128 bytes a window
+// spill writes: 128 return address, 136 FSR, 144 frame pointer, 152 scratch.
+//
+#ifdef GCU_FIBER_PLANT_NO_FPCONTROL
+#define GCU_FIBER_ASM_FSR_LOAD ""
+#else
+#define GCU_FIBER_ASM_FSR_LOAD \
+  "  stx %fsr, [%sp + 2199]\n" \
+  "  ldx [%sp + 2199], %l0\n" \
+  "  ldx [%sp + 2183], %l1\n" \
+  "  sethi %hi(0xcfc00000), %l2\n" \
+  "  andn %l0, %l2, %l0\n" \
+  "  and %l1, %l2, %l1\n" \
+  "  or %l0, %l1, %l0\n" \
+  "  stx %l0, [%sp + 2199]\n" \
+  "  ldx [%sp + 2199], %fsr\n"
+#endif
+
+// `flushw` is what preserves the registers: without it the restore below takes
+// the caller's from the context being left, not from the new stack.
+#ifdef GCU_FIBER_PLANT_NO_CALLEE_SAVED
+#define GCU_FIBER_ASM_FLUSHW ""
+#else
+#define GCU_FIBER_ASM_FLUSHW "  flushw\n"
+#endif
+
+__asm__(
+  ".text\n"
+  ".align 16\n"
+  ".globl gcu_fiber_switch_asm\n"
+  ".hidden gcu_fiber_switch_asm\n"
+  ".type gcu_fiber_switch_asm, #function\n"
+  "gcu_fiber_switch_asm:\n"
+  "  save %sp, -176, %sp\n"
+  GCU_FIBER_ASM_FLUSHW
+  "  stx %i7, [%sp + 2175]\n"
+  "  stx %fsr, [%sp + 2183]\n"
+  "  stx %i6, [%sp + 2191]\n"
+  "  stx %sp, [%i0]\n"
+  "  mov %i1, %sp\n"
+  GCU_FIBER_ASM_FSR_LOAD
+  "  ldx [%sp + 2175], %i7\n"
+  "  ldx [%sp + 2191], %i6\n"
+  "  ret\n"
+  "   restore\n"
+  ".size gcu_fiber_switch_asm, .-gcu_fiber_switch_asm\n"
+);
+
+static void * gcu_fiber_prepare_stack(char * top, void (*entry)(void)) {
+  // Two 176-byte frames: the switch's, and above it the one whose window the
+  // first `restore` loads, all zero, where a backtrace ends.
+  char * above = top - 176;
+  char * frame = above - 176;
+  memset(frame, 0, 2 * 176);
+  // `ret` goes to %i7 + 8.
+  *(uint64_t *)(void *)(frame + 128) = (uint64_t)(uintptr_t)entry - 8;
+  *(uint64_t *)(void *)(frame + 144) = (uint64_t)(uintptr_t)above - 2047;
+  return frame - 2047;
 }
 #endif
 
@@ -646,7 +1096,7 @@ static void gcu_fiber_leave(void ** save_sp, void * new_sp,
   (void)leaving_for_good;
   (void)asan_cookie;
 #endif
-  gcu_fiber_switch_asm(save_sp, new_sp);
+  gcu_fiber_switch(save_sp, new_sp);
 }
 
 /**

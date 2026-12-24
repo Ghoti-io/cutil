@@ -118,9 +118,19 @@ extern "C" {
  * Test it, rather than the architecture, to decide whether a caller can use
  * fibers at all.
  */
-#if defined(_WIN32)
+#if defined(GCU_FIBER_FORCE_UNSUPPORTED)
+/* For testing the arm that refuses, on a platform that has a switch.  The
+ * library and its callers must be built the same way. */
+#define GCU_FIBER_SUPPORTED 0
+#elif defined(_WIN32)
 #define GCU_FIBER_SUPPORTED 1
-#elif defined(__ELF__) && (defined(__x86_64__) || defined(__aarch64__))
+#elif defined(__ELF__) && (defined(__x86_64__) || defined(__i386__) || \
+  defined(__aarch64__) || defined(__s390x__) || \
+  (defined(__sparc__) && defined(__arch64__)))
+#define GCU_FIBER_SUPPORTED 1
+#elif defined(__ELF__) && defined(__linux__) && defined(__powerpc__) && \
+  !defined(__NO_FPRS__) && (!defined(__powerpc64__) || \
+    (defined(__BIG_ENDIAN__) && (!defined(_CALL_ELF) || _CALL_ELF != 2)))
 #define GCU_FIBER_SUPPORTED 1
 #else
 #define GCU_FIBER_SUPPORTED 0

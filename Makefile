@@ -1596,9 +1596,28 @@ FIBER_GATE_SUPPORTED := yes
 FIBER_FP_PLANTS := no-mxcsr:NO_MXCSR:EachFiberKeepsItsOwnRoundingMode \
 	no-x87cw:NO_X87CW:EachFiberKeepsItsOwnRoundingMode \
 	no-callee-saved:NO_CALLEE_SAVED:CalleeSavedRegistersSurvive
+else ifneq ($(filter i%86-%,$(FIBER_TARGET)),)
+FIBER_GATE_SUPPORTED := yes
+FIBER_FP_PLANTS := no-mxcsr:NO_MXCSR:EachFiberKeepsItsOwnRoundingMode \
+	no-x87cw:NO_X87CW:EachFiberKeepsItsOwnRoundingMode \
+	no-callee-saved:NO_CALLEE_SAVED:CalleeSavedRegistersSurvive
+else ifneq ($(filter powerpc-% powerpc64-%,$(FIBER_TARGET)),)
+FIBER_GATE_SUPPORTED := yes
+FIBER_FP_PLANTS := no-fpcontrol:NO_FPCONTROL:EachFiberKeepsItsOwnRoundingMode \
+	no-callee-saved:NO_CALLEE_SAVED:CalleeSavedRegistersSurvive \
+	no-vmx:NO_VMX:CalleeSavedRegistersSurvive
+else ifneq ($(findstring s390x,$(FIBER_TARGET)),)
+FIBER_GATE_SUPPORTED := yes
+FIBER_FP_PLANTS := no-fpcontrol:NO_FPCONTROL:EachFiberKeepsItsOwnRoundingMode \
+	no-callee-saved:NO_CALLEE_SAVED:CalleeSavedRegistersSurvive
+else ifneq ($(findstring sparc64,$(FIBER_TARGET)),)
+# No callee-saved plant: without its flush the program crashes before the test
+# can name the fault, so suite-level cross runs carry that one.
+FIBER_GATE_SUPPORTED := yes
+FIBER_FP_PLANTS := no-fpcontrol:NO_FPCONTROL:EachFiberKeepsItsOwnRoundingMode
 else
-# i686, s390x, powerpc, sparc: no switch routine, the tests skip, and a gate
-# that runs skipped tests proves nothing.  The gate says so and stops.
+# A target with no switch routine: the tests skip, and a gate that runs skipped
+# tests proves nothing.  The gate says so and stops.
 FIBER_GATE_SUPPORTED := no
 FIBER_FP_PLANTS :=
 endif
