@@ -1219,21 +1219,32 @@ check-win32-linkage: | $(BUILD_DIR)/include/$(SUITE)/$(PROJECT)/float.h $(BUILD_
 		|| exit 1; \
 	done
 
+# The programs are a target beside the gates, not the recipe of `test`: make does not run the recipe of a target one of
+# whose prerequisites failed, with -k either, so one failing gate used to leave every test program unrun. With `make -k
+# test` the programs now run whatever a gate does, and `test` fails if either does. .WAIT keeps them after the gates under
+# -j; a make older than 4.4 takes it for the empty target it is here.
+.PHONY: run-tests .WAIT
+.WAIT:
+
 test: ## Make and run the Unit tests
+test: $(APP_DIR)/$(TARGET) $(TEST_BINARIES) $(TEST_GATES) .WAIT run-tests
+
 # Both the prerequisites and the run lines are derived from TEST_NAMES, so
 # adding a test to that list is all it takes to have it built and executed.
 # They used to be hand-maintained in parallel, which made it possible to add a
 # test that was compiled but never run.
-test: $(APP_DIR)/$(TARGET) $(TEST_BINARIES) $(TEST_GATES)
+run-tests: $(APP_DIR)/$(TARGET) $(TEST_BINARIES)
 	@printf "\033[0;32m"
 	@printf "############################\n"
 	@printf "### Running normal tests ###\n"
 	@printf "############################\n"
 	@printf "\033[0m"
-	@for t in $(TEST_BINARIES); do \
+	@failed=""; \
+	for t in $(TEST_BINARIES); do \
 		printf "\n--- $$t ---\n"; \
-		env LD_LIBRARY_PATH="$(APP_DIR)" $$t --gtest_brief=1 || exit 1; \
-	done
+		env LD_LIBRARY_PATH="$(APP_DIR)" $$t --gtest_brief=1 || failed="$$failed $$(basename $$t)"; \
+	done; \
+	if [ -n "$$failed" ]; then printf '\n### Failing suites:%s ###\n' "$$failed" >&2; exit 1; fi
 
 ####################################################################
 # Sanitizer builds (ASan + UBSan)
