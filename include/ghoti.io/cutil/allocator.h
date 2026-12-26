@@ -77,6 +77,41 @@ typedef struct GCU_Allocator {
 GCU_API const GCU_Allocator * gcu_allocator_default(void);
 
 /**
+ * Get the stdlib-backed allocator that overwrites what it releases.
+ *
+ * It keeps the contract of gcu_allocator_default(), and every block is
+ * overwritten with zeros before it goes back to the C library, so that a
+ * password, a key or a token does not stay in freed memory.  `realloc_fn`
+ * always moves: it allocates, copies, then overwrites and releases the old
+ * block, because the C library's realloc() may leave the old octets behind.
+ *
+ * Each block carries its size in front of it, so a block from this allocator
+ * must be released or resized by it: not by `free()`, and not by another
+ * allocator.
+ *
+ * The pointer is to a process-global constant and may be used from any thread.
+ *
+ * It does not reach what has been copied elsewhere: the stack, registers, a
+ * stream's buffer, the operating system's buffers or swap.
+ *
+ * @return A pointer to the wiping allocator.
+ */
+GCU_API const GCU_Allocator * gcu_allocator_wiping(void);
+
+/**
+ * Make an allocator that takes its blocks from another and overwrites each one
+ * before giving it back.
+ *
+ * As gcu_allocator_wiping(), over `base` in place of the C library.  `base` is
+ * never asked to resize a block.
+ *
+ * @param base Where the memory comes from, or `NULL` for the default.  It is
+ *   borrowed, and must outlive every use of the result.
+ * @return The allocator, by value.
+ */
+GCU_API GCU_Allocator gcu_allocator_wiping_over(const GCU_Allocator * base);
+
+/**
  * Allocate through an allocator, defaulting when none is supplied.
  *
  * @param allocator The allocator to use, or `NULL` for the default.

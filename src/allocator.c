@@ -24,7 +24,9 @@
  * helpers declared in cutil/allocator.h.
  */
 
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <ghoti.io/cutil/macros.h>
 #include <ghoti.io/cutil/allocator.h>
 #include <ghoti.io/cutil/safemath.h>
@@ -74,6 +76,89 @@ static const GCU_Allocator default_allocator = {
 
 const GCU_Allocator * gcu_allocator_default(void) {
   return &default_allocator;
+}
+
+/* What stands before a block of the wiping allocator: its size, padded so that
+ * the block after it stays aligned for any type. */
+typedef union WipingHeader {
+  size_t size;
+  max_align_t align;
+} WipingHeader;
+
+/* memset through a pointer the compiler must read, so that it cannot know the
+ * call and drop it as a store nobody reads. */
+static void * (*volatile const wiping_set)(void *, int, size_t) = memset;
+
+static void * wiping_malloc(void * ctx, size_t size) {
+  const GCU_Allocator * base = (const GCU_Allocator *)ctx;
+  if (size > SIZE_MAX - sizeof(WipingHeader)) {
+    return NULL;
+  }
+  WipingHeader * header =
+    (WipingHeader *)base->malloc_fn(base->ctx, sizeof(WipingHeader) + size);
+  if (!header) {
+    return NULL;
+  }
+  header->size = size;
+  return header + 1;
+}
+
+static void * wiping_calloc(void * ctx, size_t nitems, size_t size) {
+  const GCU_Allocator * base = (const GCU_Allocator *)ctx;
+  size_t total;
+  if (!gcu_safe_mul_size(nitems, size, &total) ||
+      total > SIZE_MAX - sizeof(WipingHeader)) {
+    return NULL;
+  }
+  /* The base's calloc, so that fresh pages from the system are not written. */
+  WipingHeader * header =
+    (WipingHeader *)base->calloc_fn(base->ctx, 1, sizeof(WipingHeader) + total);
+  if (!header) {
+    return NULL;
+  }
+  header->size = total;
+  return header + 1;
+}
+
+static void wiping_free(void * ctx, void * ptr) {
+  const GCU_Allocator * base = (const GCU_Allocator *)ctx;
+  if (!ptr) {
+    return;
+  }
+  WipingHeader * header = (WipingHeader *)ptr - 1;
+  (void)wiping_set(header, 0, sizeof(WipingHeader) + header->size);
+  base->free_fn(base->ctx, header);
+}
+
+static void * wiping_realloc(void * ctx, void * ptr, size_t size) {
+  void * next = wiping_malloc(ctx, size);
+  if (!next || !ptr) {
+    return next;
+  }
+  size_t old = ((const WipingHeader *)ptr - 1)->size;
+  memcpy(next, ptr, old < size ? old : size);
+  wiping_free(ctx, ptr);
+  return next;
+}
+
+static const GCU_Allocator wiping_allocator = {
+  .ctx = (void *)&default_allocator,
+  .malloc_fn = wiping_malloc,
+  .calloc_fn = wiping_calloc,
+  .realloc_fn = wiping_realloc,
+  .free_fn = wiping_free,
+};
+
+const GCU_Allocator * gcu_allocator_wiping(void) {
+  return &wiping_allocator;
+}
+
+GCU_Allocator gcu_allocator_wiping_over(const GCU_Allocator * base) {
+  GCU_Allocator result = wiping_allocator;
+  if (base) {
+    result.ctx = (void *)base;
+  }
+  return result;
 }
 
 void * gcu_allocator_malloc(const GCU_Allocator * allocator, size_t size) {

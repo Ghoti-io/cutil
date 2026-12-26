@@ -3,6 +3,11 @@
  * Tests for the pluggable allocator vtable and its dispatch helpers.
  */
 
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <string>
 #include <cstring>
 #include <gtest/gtest.h>
 
@@ -174,6 +179,95 @@ TEST(Helpers, FreeOfNullDoesNotReachTheAllocator) {
   GCU_Allocator a = {&rec, rec_malloc, rec_calloc, rec_realloc, rec_free};
   gcu_allocator_free(&a, nullptr);
   EXPECT_EQ(rec.frees, 0);
+}
+
+// ---- The wiping allocator ----------------------------------------------------
+
+namespace {
+
+// Under the wiping allocator: it keeps each block's size so that free can look
+// at what it was handed back.
+struct Looking {
+  std::map<void *, size_t> live;
+  size_t dirty = 0; // blocks handed back with something still in them
+};
+
+void * look_malloc(void * ctx, size_t n) {
+  void * p = malloc(n);
+  if (p) {
+    static_cast<Looking *>(ctx)->live[p] = n;
+  }
+  return p;
+}
+void * look_calloc(void * ctx, size_t items, size_t n) {
+  void * p = calloc(items, n);
+  if (p) {
+    static_cast<Looking *>(ctx)->live[p] = items * n;
+  }
+  return p;
+}
+void * look_realloc(void *, void *, size_t) {
+  ADD_FAILURE() << "the base was asked to resize, which leaves the old block";
+  return nullptr;
+}
+void look_free(void * ctx, void * p) {
+  Looking * l = static_cast<Looking *>(ctx);
+  auto at = l->live.find(p);
+  ASSERT_NE(at, l->live.end());
+  const unsigned char * octets = static_cast<const unsigned char *>(p);
+  for (size_t i = 0; i < at->second; i++) {
+    if (octets[i] != 0) {
+      l->dirty++;
+      break;
+    }
+  }
+  l->live.erase(at);
+  free(p);
+}
+
+} // namespace
+
+TEST(Wiping, EveryBlockIsHandedBackOverwritten) {
+  Looking looking;
+  const GCU_Allocator base =
+      {&looking, look_malloc, look_calloc, look_realloc, look_free};
+  GCU_Allocator a = gcu_allocator_wiping_over(&base);
+
+  char * p = static_cast<char *>(gcu_allocator_realloc(&a, nullptr, 5));
+  ASSERT_NE(p, nullptr);
+  memcpy(p, "abcd", 5);
+  p = static_cast<char *>(gcu_allocator_realloc(&a, p, 5000));
+  ASSERT_NE(p, nullptr);
+  EXPECT_STREQ(p, "abcd");
+  memset(p, 'x', 5000);
+  p = static_cast<char *>(gcu_allocator_realloc(&a, p, 2));
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(memcmp(p, "xx", 2), 0);
+  gcu_allocator_free(&a, p);
+
+  char * z = static_cast<char *>(gcu_allocator_calloc(&a, 10, 3));
+  ASSERT_NE(z, nullptr);
+  EXPECT_EQ(memcmp(z, std::string(30, '\0').data(), 30), 0);
+  memset(z, 'y', 30);
+  gcu_allocator_free(&a, z);
+
+  EXPECT_EQ(looking.dirty, 0u);
+  EXPECT_TRUE(looking.live.empty());
+}
+
+TEST(Wiping, KeepsTheAllocatorContract) {
+  const GCU_Allocator * a = gcu_allocator_wiping();
+  void * p = gcu_allocator_malloc(a, 0);
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(p) % alignof(max_align_t), 0u);
+  EXPECT_EQ(gcu_allocator_realloc(a, p, SIZE_MAX), nullptr);
+  p = gcu_allocator_realloc(a, p, 0);
+  ASSERT_NE(p, nullptr);
+  gcu_allocator_free(a, p);
+  EXPECT_EQ(gcu_allocator_calloc(a, SIZE_MAX / 2, 3), nullptr);
+  EXPECT_EQ(gcu_allocator_calloc(a, SIZE_MAX, 1), nullptr);
+  gcu_allocator_free(a, nullptr);
+  a->free_fn(a->ctx, nullptr);
 }
 
 int main(int argc, char ** argv) {

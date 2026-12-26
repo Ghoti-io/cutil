@@ -49,6 +49,8 @@
 #define gcu_allocator_free GHOTIIO_CUTIL(gcu_allocator_free)
 #define gcu_allocator_malloc GHOTIIO_CUTIL(gcu_allocator_malloc)
 #define gcu_allocator_realloc GHOTIIO_CUTIL(gcu_allocator_realloc)
+#define gcu_allocator_wiping GHOTIIO_CUTIL(gcu_allocator_wiping)
+#define gcu_allocator_wiping_over GHOTIIO_CUTIL(gcu_allocator_wiping_over)
 #define GCU_Array GHOTIIO_CUTIL(GCU_Array)
 #define gcu_base64_status_string GHOTIIO_CUTIL(gcu_base64_status_string)
 #define gcu_base64_encoded_size GHOTIIO_CUTIL(gcu_base64_encoded_size)
