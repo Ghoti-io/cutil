@@ -403,47 +403,56 @@ _Static_assert(sizeof(char) == 1 && sizeof(short) == 2 && sizeof(int) == 4 &&
 #define GCU_LOCKED_64 0
 #endif
 
+// The builtins are given a type that says the address is aligned to the width,
+// which every caller promises. A 32-bit x86 compiler takes a uint64_t pointer
+// for 4-aligned, and clang then refuses the 8-byte operation as misaligned.
+typedef uint8_t GCU_Whole_u8;
+typedef uint16_t GCU_Whole_u16;
+typedef uint32_t GCU_Whole_u32;
+typedef uint64_t __attribute__((__aligned__(8))) GCU_Whole_u64;
+#define GCU_WHOLE(W, address) ((GCU_Whole_u##W *)GCU_UNCONST(uint##W##_t, address))
+
 #define GCU_FIXED_WIDTH(W) \
   uint##W##_t gcu_atomic_load_u##W(const uint##W##_t * address) { \
-    return __atomic_load_n(GCU_UNCONST(uint##W##_t, address), GCU_SEQ); \
+    return __atomic_load_n(GCU_WHOLE(W, address), GCU_SEQ); \
   } \
   void gcu_atomic_store_u##W(uint##W##_t * address, uint##W##_t value) { \
-    __atomic_store_n(address, value, GCU_SEQ); \
+    __atomic_store_n(GCU_WHOLE(W, address), value, GCU_SEQ); \
   } \
   uint##W##_t gcu_atomic_exchange_u##W(uint##W##_t * address, uint##W##_t value) { \
-    return __atomic_exchange_n(address, value, GCU_SEQ); \
+    return __atomic_exchange_n(GCU_WHOLE(W, address), value, GCU_SEQ); \
   } \
   uint##W##_t gcu_atomic_fetch_add_u##W(uint##W##_t * address, uint##W##_t operand) { \
-    return __atomic_fetch_add(address, operand, GCU_SEQ); \
+    return __atomic_fetch_add(GCU_WHOLE(W, address), operand, GCU_SEQ); \
   } \
   uint##W##_t gcu_atomic_fetch_sub_u##W(uint##W##_t * address, uint##W##_t operand) { \
-    return __atomic_fetch_sub(address, operand, GCU_SEQ); \
+    return __atomic_fetch_sub(GCU_WHOLE(W, address), operand, GCU_SEQ); \
   } \
   uint##W##_t gcu_atomic_fetch_and_u##W(uint##W##_t * address, uint##W##_t operand) { \
-    return __atomic_fetch_and(address, operand, GCU_SEQ); \
+    return __atomic_fetch_and(GCU_WHOLE(W, address), operand, GCU_SEQ); \
   } \
   uint##W##_t gcu_atomic_fetch_or_u##W(uint##W##_t * address, uint##W##_t operand) { \
-    return __atomic_fetch_or(address, operand, GCU_SEQ); \
+    return __atomic_fetch_or(GCU_WHOLE(W, address), operand, GCU_SEQ); \
   } \
   uint##W##_t gcu_atomic_fetch_xor_u##W(uint##W##_t * address, uint##W##_t operand) { \
-    return __atomic_fetch_xor(address, operand, GCU_SEQ); \
+    return __atomic_fetch_xor(GCU_WHOLE(W, address), operand, GCU_SEQ); \
   } \
   bool gcu_atomic_compare_exchange_u##W(uint##W##_t * address, \
       uint##W##_t * expected, uint##W##_t desired) { \
-    return __atomic_compare_exchange_n(address, expected, desired, false, \
+    return __atomic_compare_exchange_n(GCU_WHOLE(W, address), expected, desired, false, \
         GCU_SEQ, GCU_SEQ); \
   } \
   uint##W##_t gcu_atomic_load_relaxed_u##W(const uint##W##_t * address) { \
-    return __atomic_load_n(GCU_UNCONST(uint##W##_t, address), __ATOMIC_RELAXED); \
+    return __atomic_load_n(GCU_WHOLE(W, address), __ATOMIC_RELAXED); \
   } \
   void gcu_atomic_store_relaxed_u##W(uint##W##_t * address, uint##W##_t value) { \
-    __atomic_store_n(address, value, __ATOMIC_RELAXED); \
+    __atomic_store_n(GCU_WHOLE(W, address), value, __ATOMIC_RELAXED); \
   } \
   uint##W##_t gcu_atomic_load_acquire_u##W(const uint##W##_t * address) { \
-    return __atomic_load_n(GCU_UNCONST(uint##W##_t, address), __ATOMIC_ACQUIRE); \
+    return __atomic_load_n(GCU_WHOLE(W, address), __ATOMIC_ACQUIRE); \
   } \
   void gcu_atomic_store_release_u##W(uint##W##_t * address, uint##W##_t value) { \
-    __atomic_store_n(address, value, __ATOMIC_RELEASE); \
+    __atomic_store_n(GCU_WHOLE(W, address), value, __ATOMIC_RELEASE); \
   }
 
 GCU_FIXED_WIDTH(8)
