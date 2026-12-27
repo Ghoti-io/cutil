@@ -9,7 +9,8 @@
     check-utf-defects.py
 
 Environment: UTF_CC, UTF_CFLAGS (C compile of src/utf.c), UTF_CXX,
-UTF_CXXFLAGS (C++ compile of the test), UTF_LIBS (gtest), UTF_WORK (a scratch
+UTF_CXXFLAGS (C++ compile of the test), UTF_TEST_CFLAGS (gtest, to compile),
+UTF_LIBS (gtest, to link: clang rejects them on a compile), UTF_WORK (a scratch
 directory).
 
 Each plant is an exact replacement in a copy of src/utf.c whose anchor is
@@ -100,7 +101,7 @@ def main():
     test_obj = os.path.join(work, "test-utf-n.o")
     done = run(" ".join([os.environ["UTF_CXX"], os.environ["UTF_CXXFLAGS"], "-c",
         shlex.quote(os.path.join(ROOT, "test/test-utf-n.cpp")), "-o", shlex.quote(test_obj),
-        os.environ["UTF_LIBS"]]), shell=True)
+        os.environ["UTF_TEST_CFLAGS"]]), shell=True)
     if done.returncode != 0:
         sys.stderr.write("check-utf-defects: the test did not compile:\n%s\n" % done.stderr[-1000:])
         return 1

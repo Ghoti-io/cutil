@@ -450,6 +450,7 @@ LIBOBJECTS := \
 	$(OBJ_DIR)/vector.o
 
 TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cflags gtest`
+TEST_CFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --cflags gtest`
 
 # The checks `make test` runs besides the tests themselves. Named in a
 # variable so that a build which cannot satisfy them can clear it: the
@@ -1705,7 +1706,7 @@ check-hex-defects: $(APP_DIR)/$(TARGET) $(FLAGS_STAMP)
 check-utf-defects: ## Plant each way the length-delimited UTF conversions can be wrong and require the tests to notice
 check-utf-defects: $(APP_DIR)/$(TARGET) $(FLAGS_STAMP)
 	@UTF_CC='$(CC)' UTF_CFLAGS='$(CFLAGS) $(INCLUDE)' UTF_CXX='$(CXX)' UTF_CXXFLAGS='$(CXXFLAGS) $(INCLUDE)' \
-	 UTF_LIBS='$(TESTFLAGS)' UTF_WORK='$(BUILD_DIR)/utf-plants' python3 tools/check-utf-defects.py
+	 UTF_LIBS='$(TESTFLAGS)' UTF_TEST_CFLAGS='$(TEST_CFLAGS)' UTF_WORK='$(BUILD_DIR)/utf-plants' python3 tools/check-utf-defects.py
 
 .PHONY: check-fiber-defects
 check-fiber-defects: ## Plant each way the fibers can be wrong and require the tests to notice
@@ -2355,12 +2356,12 @@ COMMON_STAMP_TEXT := $(CC) $(CXX) $(INCLUDE) $(TESTFLAGS) $(GTEST_FLAGS_NOW) \
 .PHONY: force-flags
 $(FLAGS_STAMP): force-flags
 	@mkdir -p $(@D)
-	@printf '%s\n' '$(COMMON_STAMP_TEXT) $(CFLAGS) $(FILE_CFLAGS) $(FIBER_CFLAGS) $(CXXFLAGS) $(LDFLAGS) $(CUTILLIBRARY) $(call TEST_CPPFLAGS_ALL,$(APP_DIR))' > $@.new
+	@printf '%s\n' '$(COMMON_STAMP_TEXT) $(TEST_CFLAGS) $(CFLAGS) $(FILE_CFLAGS) $(FIBER_CFLAGS) $(CXXFLAGS) $(LDFLAGS) $(CUTILLIBRARY) $(call TEST_CPPFLAGS_ALL,$(APP_DIR))' > $@.new
 	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@
 
 $(ASAN_FLAGS_STAMP): force-flags
 	@mkdir -p $(@D)
-	@printf '%s\n' '$(COMMON_STAMP_TEXT) $(ASAN_CFLAGS) $(FILE_CFLAGS) $(FIBER_CFLAGS) $(ASAN_CXXFLAGS) $(ASAN_LDFLAGS) $(ASAN_CUTILLIBRARY) $(call TEST_CPPFLAGS_ALL,$(ASAN_APP_DIR))' > $@.new
+	@printf '%s\n' '$(COMMON_STAMP_TEXT) $(TEST_CFLAGS) $(ASAN_CFLAGS) $(FILE_CFLAGS) $(FIBER_CFLAGS) $(ASAN_CXXFLAGS) $(ASAN_LDFLAGS) $(ASAN_CUTILLIBRARY) $(call TEST_CPPFLAGS_ALL,$(ASAN_APP_DIR))' > $@.new
 	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@
 
 $(TSAN_FLAGS_STAMP): force-flags
