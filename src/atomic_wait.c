@@ -132,6 +132,7 @@ void gcu_atomic_notify_all(const void * address) {
 
 #ifdef __linux__
 #include <linux/futex.h>
+#include <linux/time_types.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -247,22 +248,39 @@ static void unpark(const void * address) {
 // same Dekker argument as the parking lot's count.
 static uint32_t futex_waiters;
 
+// A relative wait of `timeout_ns`, or none when it is negative. The kernel's
+// timespec is used rather than the C library's: a 32-bit library may give
+// `time_t` 64 bits while SYS_futex still reads two longs, which makes a wait
+// end early. So a 32-bit build asks for futex_time64, and falls back to the
+// old call only on a kernel that predates it.
 static long futex(const uint32_t * address, int op, uint32_t value,
-    const struct timespec * timeout) {
-  return syscall(SYS_futex, address, op, value, timeout, NULL, 0);
+    int64_t timeout_ns) {
+  const int64_t seconds = timeout_ns / 1000000000;
+  const int64_t nanoseconds = timeout_ns % 1000000000;
+#ifdef SYS_futex_time64
+  struct __kernel_timespec wide = {seconds, nanoseconds};
+  long r = syscall(SYS_futex_time64, address, op, value,
+      timeout_ns < 0 ? NULL : &wide, NULL, 0);
+#ifdef SYS_futex
+  if (r != -1 || errno != ENOSYS) {
+    return r;
+  }
+#else
+  return r;
+#endif
+#endif
+#ifdef SYS_futex
+  struct __kernel_old_timespec narrow = {
+      seconds > LONG_MAX ? LONG_MAX : (long)seconds, (long)nanoseconds};
+  return syscall(SYS_futex, address, op, value,
+      timeout_ns < 0 ? NULL : &narrow, NULL, 0);
+#endif
 }
 
 GCU_Atomic_Wait gcu_atomic_wait_u32(const uint32_t * address,
     uint32_t expected, int64_t timeout_ns) {
-  struct timespec relative;
-  struct timespec * timeout = NULL;
-  if (timeout_ns >= 0) {
-    relative.tv_sec = (time_t)(timeout_ns / 1000000000);
-    relative.tv_nsec = (long)(timeout_ns % 1000000000);
-    timeout = &relative;
-  }
   (void)gcu_atomic_fetch_add_u32(&futex_waiters, 1);
-  long r = futex(address, FUTEX_WAIT_PRIVATE, expected, timeout);
+  long r = futex(address, FUTEX_WAIT_PRIVATE, expected, timeout_ns);
   int error = errno;
   (void)gcu_atomic_fetch_sub_u32(&futex_waiters, 1);
   if (r == 0) {
@@ -294,7 +312,7 @@ GCU_Atomic_Wait gcu_atomic_wait_u64(const uint64_t * address,
 void gcu_atomic_notify_one(const void * address) {
 #ifdef __linux__
   if (gcu_atomic_load_u32(&futex_waiters) != 0) {
-    (void)futex((const uint32_t *)address, FUTEX_WAKE_PRIVATE, 1, NULL);
+    (void)futex((const uint32_t *)address, FUTEX_WAKE_PRIVATE, 1, -1);
   }
 #endif
   unpark(address);
@@ -303,7 +321,7 @@ void gcu_atomic_notify_one(const void * address) {
 void gcu_atomic_notify_all(const void * address) {
 #ifdef __linux__
   if (gcu_atomic_load_u32(&futex_waiters) != 0) {
-    (void)futex((const uint32_t *)address, FUTEX_WAKE_PRIVATE, INT_MAX, NULL);
+    (void)futex((const uint32_t *)address, FUTEX_WAKE_PRIVATE, INT_MAX, -1);
   }
 #endif
   unpark(address);
