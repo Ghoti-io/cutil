@@ -135,8 +135,8 @@ TEST(Thread, SingleThreadLifetime) {
 TEST(Thread, ID) {
   // Create a thread and check its ID.
   GCU_Thread thread;
-  uint64_t child_thread_id = 0;
-  uint64_t parent_thread_id = gcu_thread_get_current_id();
+  GCU_Thread child_thread_id = 0;
+  GCU_Thread parent_thread_id = gcu_thread_get_current_id();
   EXPECT_NE(0, parent_thread_id);
   EXPECT_EQ(0, gcu_thread_create(&thread, doNothing, &child_thread_id));
   EXPECT_EQ(0, gcu_thread_join(thread));

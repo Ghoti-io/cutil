@@ -191,6 +191,10 @@ FIBER_CFLAGS := $(call gcu_flag_ok,-fcf-protection=none -fcf-protection=branch)
 FILE_CFLAGS = $(if $(filter %/fiber.o,$@),$(FIBER_CFLAGS))
 # -DGHOTIIO_CUTIL_ENABLE_MEMORY_DEBUG
 LDFLAGS := -L /usr/lib -lstdc++ -lm $(EXTRA_LDFLAGS)
+# Some 32-bit targets have no 8-byte atomic instructions, and a program there
+# needs libatomic for them. The probe adds it only where a link fails without.
+ATOMIC_LIBS := $(shell echo 'long long v; int main(void) { return (int)__atomic_load_n(&v, 5); }' | $(CC) -x c - -o /dev/null 2>/dev/null || echo -latomic)
+LDFLAGS += $(ATOMIC_LIBS)
 
 
 SUITE := ghoti.io

@@ -272,18 +272,32 @@ TEST(Murmur3, KnownAnswersPerLength) {
     { 36, 0x5B4C2C16U, { 0xB64963E9DEAF2841ULL, 0xD1A2CF60B5137B76ULL }, { 0xF2596F5EB4FF5E3AULL, 0x3996B9372E6D94C0ULL } },
   };
 
+  // `out` holds little-endian bytes whatever the host, so they are decoded
+  // rather than read as host integers.
+  auto decode = [](const uint8_t * p, int bytes) {
+    uint64_t value = 0;
+    for (int i = bytes - 1; i >= 0; i--) {
+      value = (value << 8) | p[i];
+    }
+    return value;
+  };
+
   for (auto const & e : expected) {
-    uint32_t out32;
+    uint8_t raw[16];
     uint64_t out128[2];
 
-    gcu_string_murmur3_32(k, e.len, 0, &out32);
-    EXPECT_EQ(e.h32, out32) << "murmur3_32 at length " << e.len;
+    gcu_string_murmur3_32(k, e.len, 0, raw);
+    EXPECT_EQ(e.h32, decode(raw, 4)) << "murmur3_32 at length " << e.len;
 
-    gcu_string_murmur3_x86_128(k, e.len, 0, out128);
+    gcu_string_murmur3_x86_128(k, e.len, 0, raw);
+    out128[0] = decode(raw, 8);
+    out128[1] = decode(raw + 8, 8);
     EXPECT_EQ(e.h128_86[0], out128[0]) << "x86_128 lo at length " << e.len;
     EXPECT_EQ(e.h128_86[1], out128[1]) << "x86_128 hi at length " << e.len;
 
-    gcu_string_murmur3_x64_128(k, e.len, 0, out128);
+    gcu_string_murmur3_x64_128(k, e.len, 0, raw);
+    out128[0] = decode(raw, 8);
+    out128[1] = decode(raw + 8, 8);
     EXPECT_EQ(e.h128_64[0], out128[0]) << "x64_128 lo at length " << e.len;
     EXPECT_EQ(e.h128_64[1], out128[1]) << "x64_128 hi at length " << e.len;
   }
